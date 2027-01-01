@@ -8,6 +8,7 @@
 #include <strings.h>
 
 #include "cJSON.h"
+#include "http_server.h"
 #include "esp_log.h"
 #include "esp_system.h"
 #include "freertos/FreeRTOS.h"
@@ -178,7 +179,7 @@ static void setup_ble_load_current_config(void)
 
     char *pool_json = nvs_config_get_string_indexed(NVS_CONFIG_POOL, 0);
     if (pool_json != NULL) {
-        cJSON *root = cJSON_Parse(pool_json);
+        cJSON *root = HTTP_json_depth_ok(pool_json) ? cJSON_Parse(pool_json) : NULL;
         if (root != NULL) {
             cJSON *item = cJSON_GetObjectItem(root, "stratumURL");
             if (item != NULL && cJSON_IsString(item)) {
@@ -270,7 +271,7 @@ static esp_err_t setup_ble_apply_config(void)
         char *pool_json = nvs_config_get_string_indexed(NVS_CONFIG_POOL, 0);
         cJSON *root = NULL;
         if (pool_json != NULL && strlen(pool_json) > 0) {
-            root = cJSON_Parse(pool_json);
+            root = HTTP_json_depth_ok(pool_json) ? cJSON_Parse(pool_json) : NULL;
         }
         free(pool_json);
         if (root == NULL) {

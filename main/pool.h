@@ -64,5 +64,8 @@ void POOL_timing_record(GlobalState *gs, uint16_t pool_idx, uint32_t id, uint64_
 float POOL_timing_calculate_ms(GlobalState *gs, uint16_t pool_idx, uint32_t id, uint64_t now_us);
 void POOL_record_response_time(GlobalState *gs, uint16_t pool_idx, float response_time_ms, uint16_t batch_count);
 void POOL_reset_session(GlobalState *gs, uint16_t pool_idx);
+// Same, but the ASIC keeps hashing its present job. For short connection losses
+// where the pool may resume the session.
+void POOL_reset_session_keep_work(GlobalState *gs, uint16_t pool_idx);
 
 #endif /* POOL_H_ */

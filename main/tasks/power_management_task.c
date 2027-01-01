@@ -1,4 +1,10 @@
+#include "vr_frequency.h"
+#include "autotune.h"
+#include "esp_heap_caps.h"
+#include <inttypes.h>
+#include <math.h>
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "global_state.h"
@@ -31,7 +37,28 @@
 
 #define ASIC_REDUCTION 100.0
 
+#define HEALTH_LOG_FIRST_US (60 * 1000000LL)
+#define HEALTH_LOG_PERIOD_US (600 * 1000000LL)
+#define VR_COMPARE_PERIOD_US (10LL * 60 * 1000000)
+
 static const char * TAG = "power_management";
+
+// What the regulator and the chip were last told
+static uint16_t s_applied_mv;
+static float s_applied_mhz;
+
+// The saved settings, unless the auto tuner is trying others right now
+static void wanted_settings(GlobalState * GLOBAL_STATE, float * mhz, uint16_t * mv)
+{
+    if (GLOBAL_STATE->SELF_TEST_MODULE.is_active) {
+        *mhz = GLOBAL_STATE->DEVICE_CONFIG.family.asic.default_frequency_mhz;
+        *mv = GLOBAL_STATE->DEVICE_CONFIG.family.asic.default_voltage_mv;
+        return;
+    }
+    *mhz = nvs_config_get_float(NVS_CONFIG_ASIC_FREQUENCY);
+    *mv = nvs_config_get_u16(NVS_CONFIG_ASIC_VOLTAGE);
+    autotune_get_target(mhz, mv);
+}
 
 static void mining_stop(GlobalState * GLOBAL_STATE)
 {
@@ -67,10 +94,13 @@ static uint8_t mining_start(GlobalState * GLOBAL_STATE)
     ESP_LOGI(TAG, "Starting mining");
 
     POWER_MANAGEMENT_init_frequency(GLOBAL_STATE);
+    s_applied_mhz = GLOBAL_STATE->POWER_MANAGEMENT_MODULE.frequency_value;
 
-    // Restore voltage from NVS
-    uint16_t voltage = nvs_config_get_u16(NVS_CONFIG_ASIC_VOLTAGE);
+    float frequency;
+    uint16_t voltage;
+    wanted_settings(GLOBAL_STATE, &frequency, &voltage);
     VCORE_set_voltage(GLOBAL_STATE, (double) voltage / 1000.0);
+    s_applied_mv = voltage;
 
     // Wait for voltage to stabilize before touching the ASIC
     vTaskDelay(500 / portTICK_PERIOD_MS);
@@ -114,14 +144,45 @@ float POWER_MANAGEMENT_get_nominal_hashrate(const GlobalState * GLOBAL_STATE)
 void POWER_MANAGEMENT_init_frequency(GlobalState * GLOBAL_STATE)
 {
     float frequency = nvs_config_get_float(NVS_CONFIG_ASIC_FREQUENCY);
+    uint16_t voltage;
+    autotune_get_target(&frequency, &voltage);
 
     GLOBAL_STATE->POWER_MANAGEMENT_MODULE.frequency_value = frequency;
     GLOBAL_STATE->POWER_MANAGEMENT_MODULE.actual_frequency = 50.0;
     GLOBAL_STATE->POWER_MANAGEMENT_MODULE.expected_hashrate = expected_hashrate(GLOBAL_STATE);
     
     char expected_hashrate_str[16] = {0};
-    suffixString(GLOBAL_STATE->POWER_MANAGEMENT_MODULE.expected_hashrate * 1e6, expected_hashrate_str, sizeof(expected_hashrate_str), 0);
+    suffixString(GLOBAL_STATE->POWER_MANAGEMENT_MODULE.expected_hashrate * 1e9, expected_hashrate_str, sizeof(expected_hashrate_str), 0);
     ESP_LOGI(TAG, "ASIC Frequency: %g MHz, Expected hashrate: %sH/s", frequency, expected_hashrate_str);
+}
+
+static void apply_voltage(GlobalState * GLOBAL_STATE, uint16_t millivolts)
+{
+    if (millivolts == s_applied_mv) return;
+    ESP_LOGI(TAG, "setting new vcore voltage to %umV", millivolts);
+    VCORE_set_voltage(GLOBAL_STATE, (double) millivolts / 1000.0);
+    s_applied_mv = millivolts;
+}
+
+static void log_vr(const vr_state_t *vr)
+{
+    static const char *const names[VR_MODE_COUNT] = { "Auto", "Follow clock", "Fixed" };
+    ESP_LOGI(TAG, "VR frequency: %s%s, %.0f Hz (register %" PRIu32 ", %.3f ms per version)",
+             vr->mode < VR_MODE_COUNT ? names[vr->mode] : "?", vr->compare ? " (comparing)" : "",
+             vr_reg_to_hz(vr->active_reg), vr->active_reg, vr->active_reg / (double)VR_TICKS_PER_MS);
+}
+
+/* Free memory that keeps shrinking from line to line would be a leak. */
+static void log_health(GlobalState *GLOBAL_STATE)
+{
+    ESP_LOGI(TAG, "Health: up %lld min, internal memory %u KB free (lowest %u, largest block %u), PSRAM %u KB free, Wi-Fi drops %" PRIu32,
+             esp_timer_get_time() / 60000000,
+             (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) / 1024),
+             (unsigned)(heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) / 1024),
+             (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) / 1024),
+             (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024),
+             GLOBAL_STATE->SYSTEM_MODULE.wifi_stats.drops);
+    log_vr(&GLOBAL_STATE->VR);
 }
 
 void POWER_MANAGEMENT_task(void * pvParameters)
@@ -134,11 +195,12 @@ void POWER_MANAGEMENT_task(void * pvParameters)
     SystemModule * sys_module = &GLOBAL_STATE->SYSTEM_MODULE;
 
     POWER_MANAGEMENT_init_frequency(GLOBAL_STATE);
+    int64_t vr_compare_switch_us = 0;
+    int64_t next_health_us = HEALTH_LOG_FIRST_US;
     
-    float last_asic_frequency = power_management->frequency_value;
+    s_applied_mhz = power_management->frequency_value;
 
     vTaskDelay(500 / portTICK_PERIOD_MS);
-    uint16_t last_core_voltage = 0.0;
 
     uint16_t last_known_asic_voltage = 0;
     float last_known_asic_frequency = 0.0;
@@ -168,6 +230,10 @@ void POWER_MANAGEMENT_task(void * pvParameters)
         } else if (!wants_stop && is_paused) {
             mining_start(GLOBAL_STATE);
             is_paused = false;
+        } else if (autotune_take_chip_restart() && !is_paused) {
+            ESP_LOGW(TAG, "Restarting the chip after a failed tuning test");
+            mining_stop(GLOBAL_STATE);
+            mining_start(GLOBAL_STATE);
         }
 
         // If we've paused or have a hardware fault, skip doing anything else
@@ -201,11 +267,16 @@ void POWER_MANAGEMENT_task(void * pvParameters)
                 ESP_LOGE(TAG, "OVERHEAT! VR: %fC ASIC: %fC", power_management->vr_temp, power_management->chip_temp_avg);
             }
 
+            // A setting the tuner chose is replaced by the tuner. The user's own is lowered below.
+            bool tuner_handles_it = autotune_on_overheat(fmaxf(power_management->chip_temp_avg, power_management->chip_temp2_avg),
+                                                         power_management->vr_temp);
             last_known_asic_voltage = nvs_config_get_u16(NVS_CONFIG_ASIC_VOLTAGE);
             last_known_asic_frequency = nvs_config_get_float(NVS_CONFIG_ASIC_FREQUENCY);
             // Intentionally left in manual at 100% after recovery, so the user notices the device overheated.
-            nvs_config_set_bool(NVS_CONFIG_AUTO_FAN_SPEED, false);
-            nvs_config_set_u16(NVS_CONFIG_MANUAL_FAN_SPEED, 100);
+            if (!tuner_handles_it) {
+                nvs_config_set_bool(NVS_CONFIG_AUTO_FAN_SPEED, false);
+                nvs_config_set_u16(NVS_CONFIG_MANUAL_FAN_SPEED, 100);
+            }
             nvs_config_set_bool(NVS_CONFIG_OVERHEAT_MODE, true);
             ESP_LOGW(TAG, "Entering safe mode due to overheat condition. System operation halted.");
             mining_stop(GLOBAL_STATE);
@@ -254,10 +325,15 @@ void POWER_MANAGEMENT_task(void * pvParameters)
                 reduced_voltage = (uint16_t) min_voltage;
             }
 
-            nvs_config_set_u16(NVS_CONFIG_ASIC_VOLTAGE, reduced_voltage);
-            nvs_config_set_float(NVS_CONFIG_ASIC_FREQUENCY, reduced_asic_frequency);
-            
-            ESP_LOGI(TAG, "Restoring at reduced settings: %umV (was %umV), %.0f MHz (was %.0f MHz)",
+            if (tuner_handles_it) {
+                reduced_voltage = last_known_asic_voltage;
+                reduced_asic_frequency = last_known_asic_frequency;
+            } else {
+                nvs_config_set_u16(NVS_CONFIG_ASIC_VOLTAGE, reduced_voltage);
+                nvs_config_set_float(NVS_CONFIG_ASIC_FREQUENCY, reduced_asic_frequency);
+            }
+
+            ESP_LOGI(TAG, "Restoring at %s settings: %umV (was %umV), %.0f MHz (was %.0f MHz)", tuner_handles_it ? "stable" : "reduced",
                      reduced_voltage, last_known_asic_voltage, reduced_asic_frequency, last_known_asic_frequency);
 
             uint8_t chip_count = mining_start(GLOBAL_STATE);
@@ -269,21 +345,17 @@ void POWER_MANAGEMENT_task(void * pvParameters)
             }
         }
 
-        uint16_t core_voltage = GLOBAL_STATE->SELF_TEST_MODULE.is_active
-                                 ? GLOBAL_STATE->DEVICE_CONFIG.family.asic.default_voltage_mv
-                                 : nvs_config_get_u16(NVS_CONFIG_ASIC_VOLTAGE);
-        float asic_frequency = GLOBAL_STATE->SELF_TEST_MODULE.is_active
-                                 ? GLOBAL_STATE-> DEVICE_CONFIG.family.asic.default_frequency_mhz
-                                 : nvs_config_get_float(NVS_CONFIG_ASIC_FREQUENCY);
+        uint16_t core_voltage;
+        float asic_frequency;
+        wanted_settings(GLOBAL_STATE, &asic_frequency, &core_voltage);
 
-        if (core_voltage != last_core_voltage) {
-            ESP_LOGI(TAG, "setting new vcore voltage to %umV", core_voltage);
-            VCORE_set_voltage(GLOBAL_STATE, (double) core_voltage / 1000.0);
-            last_core_voltage = core_voltage;
-        }
+        // Going faster, the voltage rises first. Going slower, it falls last, so
+        // the chip never runs a high clock on a voltage meant for a lower one.
+        bool slower = asic_frequency < s_applied_mhz;
+        if (!slower) apply_voltage(GLOBAL_STATE, core_voltage);
 
-        if (asic_frequency != last_asic_frequency) {
-            ESP_LOGI(TAG, "New ASIC frequency requested: %g MHz (current: %g MHz)", asic_frequency, last_asic_frequency);
+        if (asic_frequency != s_applied_mhz) {
+            ESP_LOGI(TAG, "New ASIC frequency requested: %g MHz (current: %g MHz)", asic_frequency, s_applied_mhz);
             
             power_management->frequency_value = asic_frequency;
             power_management->expected_hashrate = expected_hashrate(GLOBAL_STATE);
@@ -292,10 +364,37 @@ void POWER_MANAGEMENT_task(void * pvParameters)
             uint8_t difficulty_power = calculate_effective_asic_difficulty(power_management->expected_hashrate);
             ASIC_set_difficulty(GLOBAL_STATE, difficulty_power);
             if (GLOBAL_STATE->create_jobs_task_handle != NULL) {
-                xTaskNotify(GLOBAL_STATE->create_jobs_task_handle, CREATE_JOBS_NOTIFY_REFRESH, eSetValueWithOverwrite);
+                // Without overwrite: new work that is already waiting matters more
+                xTaskNotify(GLOBAL_STATE->create_jobs_task_handle, CREATE_JOBS_NOTIFY_REFRESH, eSetValueWithoutOverwrite);
             }
             
-            last_asic_frequency = asic_frequency;
+            s_applied_mhz = asic_frequency;
+        }
+        if (slower) apply_voltage(GLOBAL_STATE, core_voltage);
+
+        // Version-rolling settings, and the timed switch while comparing modes
+        vr_state_t *vr = &GLOBAL_STATE->VR;
+        uint16_t vr_mode = nvs_config_get_u16(NVS_CONFIG_VR_MODE);
+        uint16_t vr_hz = nvs_config_get_u16(NVS_CONFIG_VR_FREQUENCY);
+        if (vr->compare) {
+            int64_t now_us = esp_timer_get_time();
+            vr_mode = vr->mode;
+            if (vr_compare_switch_us == 0 || now_us >= vr_compare_switch_us) {
+                vr_mode = (vr->mode == VR_MODE_AUTO) ? VR_MODE_FOLLOW_CLOCK : VR_MODE_AUTO;
+                vr_compare_switch_us = now_us + VR_COMPARE_PERIOD_US;
+            }
+        } else {
+            vr_compare_switch_us = 0;
+        }
+        if (GLOBAL_STATE->ASIC_initalized && (vr_mode != vr->mode || vr_hz != vr->base_hz)) {
+            vr->mode = vr_mode;
+            vr->base_hz = vr_hz;
+            ASIC_apply_version_rolling(GLOBAL_STATE);
+            log_vr(vr);
+            // Fresh work, so the chips do not repeat part of the present job
+            if (GLOBAL_STATE->create_jobs_task_handle != NULL) {
+                xTaskNotify(GLOBAL_STATE->create_jobs_task_handle, CREATE_JOBS_NOTIFY_REFRESH, eSetValueWithoutOverwrite);
+            }
         }
 
         // Check for changing of overheat mode
@@ -307,6 +406,11 @@ void POWER_MANAGEMENT_task(void * pvParameters)
         }
 
         VCORE_check_fault(GLOBAL_STATE);
+
+        if (esp_timer_get_time() >= next_health_us) {
+            next_health_us += HEALTH_LOG_PERIOD_US;
+            log_health(GLOBAL_STATE);
+        }
 
         // looper:
         vTaskDelay(POLL_RATE / portTICK_PERIOD_MS);

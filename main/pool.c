@@ -4,6 +4,8 @@
 #include "global_state.h"
 #include "system.h"
 #include "esp_log.h"
+#include "asic_stats.h"
+#include "net_ping.h"
 
 static inline void update_pending_shares(PoolSession *session)
 {
@@ -82,6 +84,7 @@ void POOL_notify_accepted_share(GlobalState * GLOBAL_STATE, uint16_t pool_idx)
     PoolSession * session = get_pool_session(GLOBAL_STATE, pool_idx);
     if (!session) return;
     session->shares_accepted++;
+    asic_stats_on_share_result(true, false);
     update_pending_shares(session);
 }
 
@@ -92,6 +95,7 @@ void POOL_notify_work_received(GlobalState * GLOBAL_STATE, uint16_t pool_idx)
     PoolSession * session = get_pool_session(GLOBAL_STATE, pool_idx);
     if (!session) return;
     session->work_received++;
+    asic_stats_on_work();
     session->pool_error[0] = '\0';
 }
 
@@ -160,6 +164,13 @@ static int compare_rejected_reason_stats(const void *a, const void *b) {
     return (eb->count > ea->count) - (ea->count > eb->count);
 }
 
+/* Pools word it differently. All of these mean the block changed while the share was on its way. */
+static bool is_stale(const char * msg)
+{
+    return msg && (strcasestr(msg, "stale") || strcasestr(msg, "job not found") || strcasestr(msg, "unknown job") ||
+                   strcasestr(msg, "invalid job") || strcasestr(msg, "invalid-job"));
+}
+
 void POOL_notify_rejected_share(GlobalState * GLOBAL_STATE, uint16_t pool_idx, const char * error_msg)
 {
     if (!GLOBAL_STATE) return;
@@ -167,6 +178,7 @@ void POOL_notify_rejected_share(GlobalState * GLOBAL_STATE, uint16_t pool_idx, c
     PoolSession * session = get_pool_session(GLOBAL_STATE, pool_idx);
     if (!session) return;
     session->shares_rejected++;
+    asic_stats_on_share_result(false, is_stale(error_msg));
     update_pending_shares(session);
 
     if (!error_msg) return;
@@ -199,6 +211,7 @@ void POOL_record_response_time(GlobalState * GLOBAL_STATE, uint16_t pool_idx, fl
     PoolSession *session = get_pool_session(GLOBAL_STATE, pool_idx);
     if (!session) return;
     session->response_time = response_time_ms;
+    net_ping_stratum_sample(response_time_ms);
     session->response_share_batch = batch_count;
     if (session->response_time_min <= 0.0f || response_time_ms < session->response_time_min) {
         session->response_time_min = response_time_ms;
@@ -208,7 +221,7 @@ void POOL_record_response_time(GlobalState * GLOBAL_STATE, uint16_t pool_idx, fl
     }
 }
 
-void POOL_reset_session(GlobalState * GLOBAL_STATE, uint16_t pool_idx)
+static void reset_session(GlobalState * GLOBAL_STATE, uint16_t pool_idx, bool keep_work)
 {
     if (!GLOBAL_STATE || pool_idx >= MAX_POOLS) return;
 
@@ -222,8 +235,18 @@ void POOL_reset_session(GlobalState * GLOBAL_STATE, uint16_t pool_idx)
 
     bool is_active_pool = (!GLOBAL_STATE->SYSTEM_MODULE.is_using_fallback && pool_idx == GLOBAL_STATE->SYSTEM_MODULE.primary_pool_index) ||
                           (GLOBAL_STATE->SYSTEM_MODULE.is_using_fallback && pool_idx == GLOBAL_STATE->SYSTEM_MODULE.secondary_pool_index);
-    if (is_active_pool) {
+    if (is_active_pool && !keep_work) {
         SYSTEM_clean_jobs_queue(GLOBAL_STATE);
         SYSTEM_reset_coinbase_ui_state(GLOBAL_STATE);
     }
+}
+
+void POOL_reset_session(GlobalState * GLOBAL_STATE, uint16_t pool_idx)
+{
+    reset_session(GLOBAL_STATE, pool_idx, false);
+}
+
+void POOL_reset_session_keep_work(GlobalState * GLOBAL_STATE, uint16_t pool_idx)
+{
+    reset_session(GLOBAL_STATE, pool_idx, true);
 }

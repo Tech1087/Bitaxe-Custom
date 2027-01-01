@@ -7,8 +7,10 @@
 #include "esp_system.h"
 #include "esp_heap_caps.h"
 #include "global_state.h"
+#include "firmware_info.h"
 #include "system_api_json.h"
 #include "http_server.h"
+#include "system_api_extra.h"
 #include "ota_security.h"
 #include "system.h"
 #include "nvs_config.h"
@@ -134,6 +136,7 @@ static void system_api_add_config(yyjson_mut_doc *doc, yyjson_mut_val *root, Glo
     // Versions
     yyjson_mut_obj_add_str(doc, root, "version", g->SYSTEM_MODULE.version ? g->SYSTEM_MODULE.version : "Unknown");
     yyjson_mut_obj_add_str(doc, root, "axeOSVersion", g->SYSTEM_MODULE.axeOSVersion ? g->SYSTEM_MODULE.axeOSVersion : "Unknown");
+    yyjson_mut_obj_add_str(doc, root, "baseVersion", FIRMWARE_BASE);
     yyjson_mut_obj_add_str(doc, root, "idfVersion", esp_get_idf_version());
     yyjson_mut_obj_add_str(doc, root, "boardVersion", g->DEVICE_CONFIG.board_version ? g->DEVICE_CONFIG.board_version : "Unknown");
 
@@ -247,6 +250,7 @@ static void system_api_add_config(yyjson_mut_doc *doc, yyjson_mut_val *root, Glo
     yyjson_mut_obj_add_str(doc, root, "fallbackStratumV2ChannelType", sv2_channel_type_to_string(sec_pool->sv2_channel_type));
 
     // User Preferences
+    yyjson_mut_obj_add_int(doc, root, "stratumKeepAlive", nvs_config_get_bool(NVS_CONFIG_STRATUM_KEEPALIVE) ? 1 : 0);
     yyjson_mut_obj_add_int(doc, root, "otaButtonRequired", nvs_config_get_bool(NVS_CONFIG_OTA_BUTTON_REQUIRED) ? 1 : 0);
     yyjson_mut_obj_add_uint(doc, root, "otaUnlockRemaining", ota_security_remaining_seconds());
     yyjson_mut_obj_add_int(doc, root, "useCustomWWW", nvs_config_get_bool(NVS_CONFIG_USE_CUSTOM_WWW) ? 1 : 0);
@@ -353,6 +357,7 @@ static void system_api_add_partitions(yyjson_mut_doc *doc, yyjson_mut_val *root,
 
         if (cp->version[0] != '\0') {
             yyjson_mut_obj_add_strcpy(doc, p_obj, "version", cp->version);
+            yyjson_mut_obj_add_strcpy(doc, p_obj, "base", cp->base);
             yyjson_mut_obj_add_strcpy(doc, p_obj, "compileDate", cp->compileDate);
             yyjson_mut_obj_add_strcpy(doc, p_obj, "compileTime", cp->compileTime);
             if (cp->usagePercent >= 0) {
@@ -382,6 +387,7 @@ yyjson_mut_doc* system_api_get_full_doc(GlobalState * GLOBAL_STATE, const yyjson
     system_api_add_partitions(doc, root, GLOBAL_STATE);
     system_api_add_rejected_reasons(doc, root, GLOBAL_STATE);
     system_api_add_block_info(doc, root, GLOBAL_STATE);
+    system_api_add_extra(doc, root, GLOBAL_STATE);
 
     return doc;
 }

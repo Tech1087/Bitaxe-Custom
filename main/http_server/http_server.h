@@ -12,6 +12,9 @@ bool is_local_network_host(const char * host);
 esp_err_t set_cors_headers(httpd_req_t * req);
 esp_err_t start_rest_server(GlobalState * GLOBAL_STATE);
 esp_err_t HTTP_send_json(httpd_req_t * req, const cJSON * item, int * prebuffer_len);
+bool HTTP_json_depth_ok(const char *json);
+/* The whole request body as a string to free, or NULL after an error answer was sent. */
+char *HTTP_receive_body(httpd_req_t *req);
 esp_err_t HTTP_send_json_error(httpd_req_t * req, const char * status, const char * message);
 
 #endif /* HTTP_SERVER_H_ */

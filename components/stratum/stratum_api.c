@@ -90,6 +90,7 @@ void STRATUM_V1_reset_message(StratumApiV1Message *message)
         free(message->version_string);
         message->version_string = NULL;
     }
+    message->session_id[0] = '\0';
     message->job = NULL;
     message->method = METHOD_UNKNOWN;
     message->message_id = -1;
@@ -420,6 +421,34 @@ static bool parse_get_version(yyjson_val *root, StratumApiV1Message *message)
     return true;
 }
 
+// The session id is in result[0]: [["mining.notify","<id>"], ...]. Only plain
+// characters are accepted, because it is sent back inside a JSON string.
+static void parse_session_id(yyjson_val *subscriptions, char *out, size_t out_len)
+{
+    out[0] = '\0';
+    size_t idx, max;
+    yyjson_val *entry;
+    if (!yyjson_is_arr(subscriptions)) return;
+    yyjson_arr_foreach(subscriptions, idx, max, entry) {
+        const char *id = NULL;
+        if (yyjson_is_arr(entry)) {
+            const char *name = yyjson_get_str(yyjson_arr_get(entry, 0));
+            if (name && strcmp(name, "mining.notify") == 0) id = yyjson_get_str(yyjson_arr_get(entry, 1));
+        } else if (idx == 0 && yyjson_is_str(entry) && strcmp(yyjson_get_str(entry), "mining.notify") == 0) {
+            id = yyjson_get_str(yyjson_arr_get(subscriptions, 1));
+        }
+        if (!id) continue;
+        size_t len = strlen(id);
+        if (len == 0 || len >= out_len) return;
+        for (size_t i = 0; i < len; i++) {
+            char c = id[i];
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' || c == '_')) return;
+        }
+        memcpy(out, id, len + 1);
+        return;
+    }
+}
+
 static bool parse_subscribe_result(yyjson_val *root, StratumApiV1Message *message)
 {
     yyjson_val *result = yyjson_obj_get(root, "result");
@@ -439,6 +468,7 @@ static bool parse_subscribe_result(yyjson_val *root, StratumApiV1Message *messag
 
     if (message->extranonce_str) free(message->extranonce_str);
     message->extranonce_str = strdup(e1_str);
+    parse_session_id(yyjson_arr_get(result, 0), message->session_id, sizeof(message->session_id));
 
     int64_t raw_e2 = yyjson_get_sint(extranonce2_len);
     if (raw_e2 < 0 || raw_e2 > MAX_EXTRANONCE_2_LEN) {
@@ -717,15 +747,22 @@ static void debug_stratum_tx(const char * msg)
     }
 }
 
-int STRATUM_V1_subscribe(esp_transport_handle_t transport, int send_uid, const char * model)
+int STRATUM_V1_subscribe(esp_transport_handle_t transport, int send_uid, const char * model, const char * session_id)
 {
     // Subscribe
     char subscribe_msg[BUFFER_SIZE];
     const esp_app_desc_t *app_desc = esp_app_get_description();
     const char *version = app_desc->version;	
-    snprintf(subscribe_msg, sizeof(subscribe_msg),
-        "{\"id\":%d,\"method\":\"mining.subscribe\",\"params\":[\"bitaxe/%s/%s\"]}\n",
-        send_uid, model, version);
+    if (session_id && session_id[0] != '\0') {
+        // Second parameter: ask the pool to resume an earlier session
+        snprintf(subscribe_msg, sizeof(subscribe_msg),
+            "{\"id\":%d,\"method\":\"mining.subscribe\",\"params\":[\"bitaxe/%s/%s\",\"%s\"]}\n",
+            send_uid, model, version, session_id);
+    } else {
+        snprintf(subscribe_msg, sizeof(subscribe_msg),
+            "{\"id\":%d,\"method\":\"mining.subscribe\",\"params\":[\"bitaxe/%s/%s\"]}\n",
+            send_uid, model, version);
+    }
     debug_stratum_tx(subscribe_msg);
 
     return stratum_socket_send_all(transport, subscribe_msg, strlen(subscribe_msg));
@@ -759,7 +796,8 @@ int STRATUM_V1_authorize(esp_transport_handle_t transport, int send_uid, const c
     snprintf(authorize_msg, sizeof(authorize_msg),
         "{\"id\":%d,\"method\":\"mining.authorize\",\"params\":[\"%s\",\"%s\"]}\n",
         send_uid, username, pass);
-    debug_stratum_tx(authorize_msg);
+    // The log can be read from the network, so the pool password stays out of it.
+    ESP_LOGI(TAG, "tx: {\"id\":%d,\"method\":\"mining.authorize\",\"params\":[\"%s\",\"***\"]}", send_uid, username);
 
     return stratum_socket_send_all(transport, authorize_msg, strlen(authorize_msg));
 }

@@ -13,16 +13,25 @@
 #include "esp_timer.h"
 #include "system.h"
 #include <string.h>
+#include <inttypes.h>
 
 #define TAG "stratum_task"
 #define MAX_RETRY_ATTEMPTS 3
 #define RECOVERY_PROBE_INTERVAL_MS 30000
+/* With no other pool to use, keep the ASIC running and retry quickly for this
+ * long after a working connection is lost. Powering it down and up again costs
+ * far more than a short pool restart. */
+#define SOLE_POOL_GRACE_US (60 * 1000000LL)
+#define SOLE_POOL_PROBE_INTERVAL_MS 10000
+#define WIFI_POLL_MS 100
+#define STALE_CONNECTION_OUTAGE_MS 5000
 #define IPV6_RETRY_INTERVAL_US (5 * 60 * 1000000LL)
 
 static TaskHandle_t s_primary_task_handle = NULL;
 static TaskHandle_t s_fallback_task_handle = NULL;
 static GlobalState *s_global_state = NULL;
 static volatile bool s_should_reconnect[MAX_POOLS] = {false};
+static volatile bool s_network_restored = false;
 static int64_t s_ipv6_retry_after_us[MAX_POOLS] = {0};
 
 void stratum_abort_pool(uint16_t pool_idx)
@@ -36,6 +45,14 @@ void stratum_abort_pool(uint16_t pool_idx)
     if (s_fallback_task_handle && s_global_state && pool_idx == s_global_state->SYSTEM_MODULE.secondary_pool_index) {
         xTaskNotifyGive(s_fallback_task_handle);
     }
+}
+
+void stratum_notify_network_restored(uint32_t outage_ms)
+{
+    if (outage_ms < STALE_CONNECTION_OUTAGE_MS || !s_global_state) return;
+    ESP_LOGI(TAG, "Wi-Fi was away for %" PRIu32 " ms, reconnecting to the pool", outage_ms);
+    s_network_restored = true;
+    stratum_abort_connection();
 }
 
 void stratum_abort_connection(void)
@@ -111,6 +128,7 @@ static esp_err_t run_pool_session(GlobalState *gs, uint16_t pool_idx)
     }
 
     s_should_reconnect[pool_idx] = false;
+    s_network_restored = false;
 
     // Prefer IPv6 for hostnames with an AAAA record the device can reach, unless
     // IPv4 recently worked after IPv6 failed for this pool.
@@ -123,6 +141,7 @@ static esp_err_t run_pool_session(GlobalState *gs, uint16_t pool_idx)
         stratum_set_pool_error(gs, pool_idx, "Pool unreachable");
         return ESP_FAIL;
     }
+    strlcpy(gs->SYSTEM_MODULE.active_pool_ip, addr.host_ip, sizeof(gs->SYSTEM_MODULE.active_pool_ip));
     if (!ipv6_preferred) {
         return driver->run(gs, pool_idx, &addr);
     }
@@ -142,6 +161,7 @@ static esp_err_t run_pool_session(GlobalState *gs, uint16_t pool_idx)
     }
     ESP_LOGW(TAG, "Pool %u (%s) gave no work over IPv6, trying IPv4", pool_idx, pool->url);
     s_ipv6_retry_after_us[pool_idx] = esp_timer_get_time() + IPV6_RETRY_INTERVAL_US;
+    strlcpy(gs->SYSTEM_MODULE.active_pool_ip, addr.host_ip, sizeof(gs->SYSTEM_MODULE.active_pool_ip));
     err = driver->run(gs, pool_idx, &addr);
     if (gs->SYSTEM_MODULE.pool_sessions[pool_idx].work_received <= work_before) {
         s_ipv6_retry_after_us[pool_idx] = 0;
@@ -162,7 +182,7 @@ static void start_fallback_if_needed(GlobalState *gs)
         const PoolConfig *pool = &gs->SYSTEM_MODULE.pools[sec_idx];
         uint32_t caps = esp_psram_is_initialized() ? MALLOC_CAP_SPIRAM : MALLOC_CAP_8BIT;
         ESP_LOGI(TAG, "Starting stratum_task for fallback pool %u (%s)", sec_idx, pool->url);
-        if (xTaskCreateWithCaps(stratum_task, "stratum_fb", 16384, (void *)gs, 16, &s_fallback_task_handle, caps) != pdPASS) {
+        if (xTaskCreatePinnedToCoreWithCaps(stratum_task, "stratum_fb", 16384, (void *)gs, 16, &s_fallback_task_handle, 1, caps) != pdPASS) {
             ESP_LOGE(TAG, "Failed to start fallback stratum task");
             gs->SYSTEM_MODULE.is_using_fallback = false;
             gs->SYSTEM_MODULE.pools_unavailable = true;
@@ -178,6 +198,7 @@ void stratum_notify_pool_modified(GlobalState *gs, uint16_t pool_idx)
     uint16_t prim_idx = gs->SYSTEM_MODULE.primary_pool_index;
     uint16_t sec_idx = gs->SYSTEM_MODULE.secondary_pool_index;
 
+    stratum_v1_forget_session(pool_idx);
     POOL_clear_status(gs, pool_idx);
     gs->SYSTEM_MODULE.pools_unavailable = false;
     s_ipv6_retry_after_us[pool_idx] = 0;
@@ -235,6 +256,7 @@ void stratum_task(void *pvParameters)
     }
 
     int retry_attempts = 0;
+    int64_t last_work_us = 0;
 
     while (1) {
         // Fallback task exits when primary has recovered and fallback is not forced
@@ -249,7 +271,9 @@ void stratum_task(void *pvParameters)
 
         if (!wifi_is_connected()) {
             ESP_LOGI(TAG, "WiFi disconnected, waiting...");
-            vTaskDelay(pdMS_TO_TICKS(5000));
+            while (!wifi_is_connected() || !GLOBAL_STATE->SYSTEM_MODULE.is_connected) {
+                vTaskDelay(pdMS_TO_TICKS(WIFI_POLL_MS));
+            }
             continue;
         }
 
@@ -311,8 +335,25 @@ void stratum_task(void *pvParameters)
         bool session_had_work = (GLOBAL_STATE->SYSTEM_MODULE.pool_sessions[pool_idx].work_received > work_before);
         if (err == ESP_OK || session_had_work) {
             retry_attempts = 0;
-            POOL_reset_session(GLOBAL_STATE, pool_idx);
+            last_work_us = session_had_work ? esp_timer_get_time() : 0;
+            // Lost connection rather than a settings change or pause: let the ASIC
+            // carry on. The shares it finds are sent if the pool resumes the session.
+            bool lost = session_had_work && !GLOBAL_STATE->SYSTEM_MODULE.mining_paused &&
+                        !GLOBAL_STATE->SYSTEM_MODULE.hardware_fault &&
+                        pool->protocol == STRATUM_PROTOCOL_V1 && (err != ESP_OK || s_network_restored);
+            if (lost) {
+                POOL_reset_session_keep_work(GLOBAL_STATE, pool_idx);
+            } else {
+                POOL_reset_session(GLOBAL_STATE, pool_idx);
+            }
         } else {
+            bool sole_pool = is_primary &&
+                !stratum_is_pool_configured(GLOBAL_STATE, GLOBAL_STATE->SYSTEM_MODULE.secondary_pool_index);
+            if (sole_pool && last_work_us != 0 && esp_timer_get_time() - last_work_us < SOLE_POOL_GRACE_US) {
+                ESP_LOGW(TAG, "Pool %u (%s) not answering, still mining and retrying", pool_idx, pool->url);
+                ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(2000));
+                continue;
+            }
 
             retry_attempts++;
             ESP_LOGW(TAG, "%s pool %u (%s) failed (attempt %d/%d)",
@@ -333,8 +374,9 @@ void stratum_task(void *pvParameters)
                         ESP_LOGW(TAG, "Primary pool unavailable and no fallback pool configured");
                     }
 
-                    ESP_LOGI(TAG, "Primary waiting %d seconds before retry...", RECOVERY_PROBE_INTERVAL_MS / 1000);
-                    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(RECOVERY_PROBE_INTERVAL_MS));
+                    int wait_ms = sole_pool ? SOLE_POOL_PROBE_INTERVAL_MS : RECOVERY_PROBE_INTERVAL_MS;
+                    ESP_LOGI(TAG, "Primary waiting %d seconds before retry...", wait_ms / 1000);
+                    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(wait_ms));
                 } else {
                     GLOBAL_STATE->SYSTEM_MODULE.pools_unavailable = true;
                     ESP_LOGW(TAG, "Both primary and fallback pools unavailable");

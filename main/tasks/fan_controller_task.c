@@ -8,6 +8,7 @@
 #include "nvs_config.h"
 #include "thermal.h"
 #include "PID.h"
+#include "autotune.h"
 
 #define EPSILON 0.0001f
 #define POLL_TIME_MS 100
@@ -79,7 +80,8 @@ void FAN_CONTROLLER_task(void * pvParameters)
             if (nvs_config_get_bool(NVS_CONFIG_AUTO_FAN_SPEED)) {
 
                 // Refresh PID setpoint from NVS in case it was changed via API
-                pid_setPoint = nvs_config_get_u16(NVS_CONFIG_TEMP_TARGET);
+                // The tuner keeps it a little below its temperature limit
+                pid_setPoint = autotune_fan_target(nvs_config_get_u16(NVS_CONFIG_TEMP_TARGET));
 
                 uint16_t new_pid_output_min = nvs_config_get_u16(NVS_CONFIG_MIN_FAN_SPEED);
                 if (pid_output_min != new_pid_output_min) {

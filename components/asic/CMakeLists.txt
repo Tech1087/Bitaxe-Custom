@@ -16,6 +16,7 @@ SRCS
     "bm_job_midstate.c"
     "frequency_transition_bmXX.c"
     "pll.c"
+    "vr_frequency.c"
 
 INCLUDE_DIRS 
     "include"

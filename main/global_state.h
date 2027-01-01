@@ -15,6 +15,7 @@
 #include "scoreboard.h"
 #include "system.h"
 #include "pool.h"
+#include "vr_frequency.h"
 
 typedef struct PoolConfig
 {
@@ -43,9 +44,18 @@ typedef struct {
     char version[32];
     char compileDate[16];
     char compileTime[16];
+    char base[28];          // ESP-Miner version it is based on, empty for an original
     int usagePercent;
     bool isCurrent;
 } cached_partition_t;
+
+typedef struct
+{
+    uint32_t drops;             // Wi-Fi connections lost since start
+    int last_drop_reason;
+    uint32_t last_outage_ms;
+    uint32_t longest_outage_ms;
+} WifiStats;
 
 typedef struct SystemModule
 {
@@ -67,6 +77,9 @@ typedef struct SystemModule
     char ip_addr_str[16]; // IP4ADDR_STRLEN_MAX
     char ipv6_addr_str[64]; // IPv6 address string with zone identifier (INET6_ADDRSTRLEN=46 + % + interface=15)
     char ap_ssid[12];
+    char ap_password[64];       // empty = open hotspot (first-time setup only)
+    char active_pool_ip[48];    // address of the pool connection in use
+    WifiStats wifi_stats;
     bool ap_enabled;
     bool ap_enabled_by_button;
     bool is_connected;
@@ -137,8 +150,7 @@ typedef struct GlobalState
     PowerManagementModule POWER_MANAGEMENT_MODULE;
     SelfTestModule SELF_TEST_MODULE;
     HashrateMonitorModule HASHRATE_MONITOR_MODULE;
-
-
+    vr_state_t VR;
 
     bool ASIC_initalized;
     bool psram_is_available;

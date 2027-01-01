@@ -32,6 +32,9 @@ esp_err_t stratum_socket_resolve_preferred(const char *hostname, uint16_t port, 
 // storage. Anything else is returned unchanged.
 const char *stratum_socket_strip_brackets(const char *hostname, char *buf, size_t buf_len);
 
+// Keepalive for pool connections, on by default. Counts from the next connection.
+void stratum_socket_set_keepalive(bool on);
+
 // Apply the common pool-socket options (timeouts, TCP_NODELAY, keepalive) used
 // by both the SV1 and SV2 stratum tasks.
 void stratum_socket_set_options(esp_transport_handle_t transport);

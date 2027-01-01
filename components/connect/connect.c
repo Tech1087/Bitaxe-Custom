@@ -1,4 +1,5 @@
 #include <string.h>
+#include <inttypes.h>
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_netif.h"
@@ -21,6 +22,9 @@
 #include "global_state.h"
 #include "nvs_config.h"
 #include "esp_app_desc.h"
+#include "esp_random.h"
+#include "esp_timer.h"
+#include "stratum_task.h"
 
 #if CONFIG_ESP_WPA3_SAE_PWE_HUNT_AND_PECK
 #define ESP_WIFI_SAE_MODE WPA3_SAE_PWE_HUNT_AND_PECK
@@ -63,12 +67,24 @@ static wifi_ap_record_t ap_info[WIFI_SCAN_MAX_AP_COUNT];
 static int s_retry_num = 0;
 static int clients_connected_to_ap = 0;
 static bool ap_enabled_by_button = false;
+
+// How long Wi-Fi may be away before the setup hotspot opens. A short drop must
+// not open it: the radio would leave the router's channel and the reconnect
+// would take longer.
+#define AP_FALLBACK_AFTER_DROP_MS (5 * 60 * 1000)
+#define AP_FALLBACK_AT_START_MS (60 * 1000)
+
+static TimerHandle_t reconnect_timer = NULL;
+static int64_t offline_since_us = 0;    // 0 = online
+static bool was_online = false;
+static uint8_t last_channel = 0;
 static bool mdns_initialized = false;
 static bool mdns_init_in_progress = false;
 
 static const char *get_wifi_reason_string(int reason);
 static void wifi_softap_on(void);
 static void wifi_softap_off(void);
+static void start_connecting(void);
 
 esp_err_t wifi_apply_hostname(const char *hostname)
 {
@@ -397,6 +413,52 @@ static void ip_timeout_callback(TimerHandle_t xTimer)
     }
 }
 
+static void reconnect_timer_callback(TimerHandle_t timer)
+{
+    if (is_scanning) {
+        // Connecting now would cut the scan short. Come back when it is done.
+        xTimerChangePeriod(timer, pdMS_TO_TICKS(1000), 0);
+        return;
+    }
+    ESP_LOGI(TAG, "Retrying Wi-Fi connection...");
+    start_connecting();
+}
+
+// Every failed attempt ends in a disconnect event, which plans the next one. An
+// attempt that never starts has no such event, so plan the next one here.
+static void start_connecting(void)
+{
+    esp_err_t err = esp_wifi_connect();
+    if (err == ESP_ERR_WIFI_SSID) return; // no network set up yet
+    if (err != ESP_OK && reconnect_timer != NULL) {
+        ESP_LOGW(TAG, "Wi-Fi connect did not start (%s), trying again", esp_err_to_name(err));
+        xTimerChangePeriod(reconnect_timer, pdMS_TO_TICKS(3000), 0);
+    }
+}
+
+// First tries are quick, because most drops are short. Later ones leave the
+// radio some rest.
+static uint32_t reconnect_delay_ms(int attempt)
+{
+    static const uint32_t delays[] = {0, 250, 500, 1000, 2000, 3000};
+    size_t last = sizeof(delays) / sizeof(delays[0]) - 1;
+    return delays[(size_t)attempt < last ? (size_t)attempt : last];
+}
+
+// The first tries look on the channel that worked before and take the first
+// match, which skips the 2-3 s scan of all channels. After that the full scan
+// picks the strongest access point again.
+static void set_scan_mode(bool quick)
+{
+    wifi_config_t config;
+    if (esp_wifi_get_config(WIFI_IF_STA, &config) != ESP_OK) return;
+    config.sta.scan_method = quick ? WIFI_FAST_SCAN : WIFI_ALL_CHANNEL_SCAN;
+    config.sta.channel = quick ? last_channel : 0;
+    config.sta.bssid_set = false;
+    esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &config);
+    if (err != ESP_OK) ESP_LOGW(TAG, "Could not change the Wi-Fi scan mode: %s", esp_err_to_name(err));
+}
+
 static void event_handler(void * arg, esp_event_base_t event_base, int32_t event_id, void * event_data)
 {
     GlobalState *GLOBAL_STATE = (GlobalState *)arg;
@@ -420,6 +482,10 @@ static void event_handler(void * arg, esp_event_base_t event_base, int32_t event
                 }
             }
             is_scanning = false;
+            // A drop during the scan was ignored below, so make sure we get back.
+            if ((was_online || s_retry_num > 0) && !GLOBAL_STATE->SYSTEM_MODULE.is_connected && reconnect_timer != NULL) {
+                xTimerChangePeriod(reconnect_timer, pdMS_TO_TICKS(1000), 0);
+            }
         }
 
         if (is_scanning) {
@@ -430,7 +496,7 @@ static void event_handler(void * arg, esp_event_base_t event_base, int32_t event
         if (event_id == WIFI_EVENT_STA_START) {
             ESP_LOGI(TAG, "Connecting...");
             strcpy(GLOBAL_STATE->SYSTEM_MODULE.wifi_status, "Connecting...");
-            esp_wifi_connect();
+            start_connecting();
         }
 
         if (event_id == WIFI_EVENT_STA_CONNECTED) {
@@ -452,31 +518,45 @@ static void event_handler(void * arg, esp_event_base_t event_base, int32_t event
                 return;
             }
 
-            ESP_LOGI(TAG, "Could not connect to '%.*s' [rssi %d]: reason %d", event->ssid_len, event->ssid, event->rssi, event->reason);
-            if (clients_connected_to_ap > 0) {
-                ESP_LOGI(TAG, "Client(s) connected to AP, not retrying...");
-                snprintf(GLOBAL_STATE->SYSTEM_MODULE.wifi_status, sizeof(GLOBAL_STATE->SYSTEM_MODULE.wifi_status), "Config AP connected!");
-                return;
+            ESP_LOGI(TAG, "Not connected to '%.*s' [rssi %d]: reason %d", event->ssid_len, event->ssid, event->rssi, event->reason);
+            SystemModule *module = &GLOBAL_STATE->SYSTEM_MODULE;
+            int64_t now_us = esp_timer_get_time();
+            if (offline_since_us == 0) offline_since_us = now_us;
+            if (module->is_connected) {
+                module->wifi_stats.drops++;
+                module->wifi_stats.last_drop_reason = event->reason;
             }
-
-            GLOBAL_STATE->SYSTEM_MODULE.is_connected = false;
-            wifi_softap_on();
-
-            snprintf(GLOBAL_STATE->SYSTEM_MODULE.wifi_status, sizeof(GLOBAL_STATE->SYSTEM_MODULE.wifi_status), "%s (Error %d, retry #%d)", get_wifi_reason_string(event->reason), event->reason, s_retry_num);
-            ESP_LOGI(TAG, "Wi-Fi status: %s", GLOBAL_STATE->SYSTEM_MODULE.wifi_status);
-
-            // Wait a little
-            vTaskDelay(5000 / portTICK_PERIOD_MS);
-
-            s_retry_num++;
-            ESP_LOGI(TAG, "Retrying Wi-Fi connection...");
-            esp_wifi_connect();
+            module->is_connected = false;
 
             if (ip_acquire_timer != NULL) {
                 xTimerStop(ip_acquire_timer, 0);
-            }            
+            }
+
+            // Keep trying while someone uses the hotspot, but rarely: every
+            // attempt takes the radio away from them for a moment.
+            uint32_t delay_ms = (clients_connected_to_ap > 0) ? 30000 : reconnect_delay_ms(s_retry_num);
+
+            if (clients_connected_to_ap > 0) {
+                snprintf(module->wifi_status, sizeof(module->wifi_status), "Config AP connected!");
+            } else {
+                snprintf(module->wifi_status, sizeof(module->wifi_status), "%s (Error %d, retry #%d)", get_wifi_reason_string(event->reason), event->reason, s_retry_num);
+            }
+            ESP_LOGI(TAG, "Wi-Fi status: %s", module->wifi_status);
+
+            int64_t offline_ms = (now_us - offline_since_us) / 1000;
+            if (!module->ap_enabled && offline_ms > (was_online ? AP_FALLBACK_AFTER_DROP_MS : AP_FALLBACK_AT_START_MS)) {
+                wifi_softap_on();
+            }
+
+            set_scan_mode(was_online && last_channel != 0 && s_retry_num < 2);
+            s_retry_num++;
+            if (delay_ms == 0 || reconnect_timer == NULL) {
+                start_connecting();
+            } else {
+                xTimerChangePeriod(reconnect_timer, pdMS_TO_TICKS(delay_ms), 0);
+            }
         }
-        
+
         if (event_id == WIFI_EVENT_AP_START) {
             ESP_LOGI(TAG, "Configuration Access Point enabled");
             GLOBAL_STATE->SYSTEM_MODULE.ap_enabled = true;
@@ -510,7 +590,22 @@ static void event_handler(void * arg, esp_event_base_t event_base, int32_t event
             xTimerStop(ip_acquire_timer, 0);
         }
 
+        uint32_t outage_ms = (was_online && offline_since_us != 0) ? (uint32_t)((esp_timer_get_time() - offline_since_us) / 1000) : 0;
+        offline_since_us = 0;
+        was_online = true;
+        wifi_ap_record_t connected_ap;
+        if (esp_wifi_sta_get_ap_info(&connected_ap) == ESP_OK) {
+            last_channel = connected_ap.primary;
+        }
+        if (outage_ms > 0) {
+            WifiStats *stats = &GLOBAL_STATE->SYSTEM_MODULE.wifi_stats;
+            stats->last_outage_ms = outage_ms;
+            if (outage_ms > stats->longest_outage_ms) stats->longest_outage_ms = outage_ms;
+            ESP_LOGI(TAG, "Wi-Fi back after %" PRIu32 " ms", outage_ms);
+        }
+
         GLOBAL_STATE->SYSTEM_MODULE.is_connected = true;
+        if (outage_ms > 0) stratum_notify_network_restored(outage_ms);
 
         ESP_LOGI(TAG, "Connected to SSID: %s", GLOBAL_STATE->SYSTEM_MODULE.ssid);
         strcpy(GLOBAL_STATE->SYSTEM_MODULE.wifi_status, "Connected!");
@@ -561,6 +656,28 @@ static void event_handler(void * arg, esp_event_base_t event_base, int32_t event
     }
 }
 
+// The hotspot is only open on a miner that has no Wi-Fi set up yet. After that
+// it gives access to the payout address, so it needs a password. The miner's
+// screen shows it, also as a QR code.
+static void load_ap_password(GlobalState * GLOBAL_STATE)
+{
+    SystemModule *module = &GLOBAL_STATE->SYSTEM_MODULE;
+    module->ap_password[0] = '\0';
+    if (module->ssid == NULL || module->ssid[0] == '\0') return;
+
+    char *stored = nvs_config_get_string(NVS_CONFIG_AP_PASS);
+    if (stored && strlen(stored) >= 8) {
+        strlcpy(module->ap_password, stored, sizeof(module->ap_password));
+    } else {
+        for (int i = 0; i < 10; i++) {
+            module->ap_password[i] = (char)('0' + esp_random() % 10);
+        }
+        module->ap_password[10] = '\0';
+        nvs_config_set_string(NVS_CONFIG_AP_PASS, module->ap_password);
+    }
+    free(stored);
+}
+
 esp_netif_t * wifi_init_softap(GlobalState * GLOBAL_STATE)
 {
     esp_netif_t * esp_netif_ap = esp_netif_create_default_wifi_ap();
@@ -575,7 +692,13 @@ esp_netif_t * wifi_init_softap(GlobalState * GLOBAL_STATE)
     memcpy(wifi_ap_config.ap.ssid, GLOBAL_STATE->SYSTEM_MODULE.ap_ssid, wifi_ap_config.ap.ssid_len);
     wifi_ap_config.ap.channel = 1;
     wifi_ap_config.ap.max_connection = 10;
-    wifi_ap_config.ap.authmode = WIFI_AUTH_OPEN;
+    const char *ap_password = GLOBAL_STATE->SYSTEM_MODULE.ap_password;
+    if (ap_password[0] != '\0') {
+        wifi_ap_config.ap.authmode = WIFI_AUTH_WPA2_PSK;
+        strlcpy((char *)wifi_ap_config.ap.password, ap_password, sizeof(wifi_ap_config.ap.password));
+    } else {
+        wifi_ap_config.ap.authmode = WIFI_AUTH_OPEN;
+    }
     wifi_ap_config.ap.pmf_cfg.required = false;
 
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &wifi_ap_config));
@@ -761,13 +884,19 @@ void wifi_init(GlobalState * GLOBAL_STATE)
     /* Initialize Wi-Fi */
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&cfg));
+    // The settings live in our own storage and are applied at every start. Keeping
+    // the driver's copy in RAM avoids a flash write each time a retry changes it.
+    ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
+
+    reconnect_timer = xTimerCreate("wifi_reconnect", pdMS_TO_TICKS(1000), pdFALSE, NULL, reconnect_timer_callback);
 
     wifi_softap_on();
 
+    GLOBAL_STATE->SYSTEM_MODULE.ssid = nvs_config_get_string(NVS_CONFIG_WIFI_SSID);
+    load_ap_password(GLOBAL_STATE);
+
     /* Initialize AP */
     wifi_init_softap(GLOBAL_STATE);
-
-    GLOBAL_STATE->SYSTEM_MODULE.ssid = nvs_config_get_string(NVS_CONFIG_WIFI_SSID);
 
     /* Skip connection if SSID is null */
     if (strlen(GLOBAL_STATE->SYSTEM_MODULE.ssid) == 0) {
@@ -805,7 +934,18 @@ void wifi_init(GlobalState * GLOBAL_STATE)
 
         free(hostname);
 
+        /* The hotspot is configured but stays off unless Wi-Fi cannot be reached */
+        wifi_softap_off();
+
+        /* Shares and work are small. A 20 MHz channel has the better range and
+         * fewer retries on a busy 2.4 GHz band than 40 MHz. */
+        esp_err_t bw_err = esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW20);
+        if (bw_err != ESP_OK) {
+            ESP_LOGW(TAG, "Could not set 20 MHz Wi-Fi bandwidth: %s", esp_err_to_name(bw_err));
+        }
+
         /* Start Wi-Fi */
+        offline_since_us = esp_timer_get_time();
         ESP_ERROR_CHECK(esp_wifi_start());
 
         ESP_LOGI(TAG, "wifi_init_sta finished.");
@@ -888,6 +1028,19 @@ static const char *get_wifi_reason_string(int reason) {
         }
     }
     return "Unknown error";
+}
+
+bool wifi_get_link_info(wifi_link_info_t *info)
+{
+    memset(info, 0, sizeof(*info));
+    wifi_ap_record_t ap;
+    if (esp_wifi_sta_get_ap_info(&ap) != ESP_OK) return false;
+    memcpy(info->bssid, ap.bssid, sizeof(info->bssid));
+    info->channel = ap.primary;
+    info->rssi = ap.rssi;
+    info->authmode = ap.authmode;
+    info->phy = ap.phy_11n ? "802.11n" : ap.phy_11g ? "802.11g" : "802.11b";
+    return true;
 }
 
 bool wifi_is_connected(void)

@@ -15,6 +15,12 @@
 #include "system.h"
 #include "http_server.h"
 #include "stratum_task.h"
+#include "asic_stats.h"
+#include "autotune.h"
+#include "update_guard.h"
+#include "stratum_socket.h"
+#include "github_update.h"
+#include "net_ping.h"
 #include "i2c_bitaxe.h"
 #include "adc.h"
 #include "nvs_config.h"
@@ -39,6 +45,10 @@
 static GlobalState GLOBAL_STATE;
 
 static const char * TAG = "bitaxe";
+
+// The Wi-Fi driver runs on core 0. Everything between a new job or a found nonce
+// and the pool runs on core 1, so web pages and Wi-Fi work do not hold it up.
+#define MINING_CORE 1
 
 // SV2 certificate dates are only judged against a clock NTP has set.
 static void on_ntp_sync(struct timeval * tv)
@@ -150,6 +160,9 @@ void app_main(void)
         return;
     }
 
+    // Goes back to the previous version if a new one keeps crashing
+    update_guard_check_boot();
+
     // Check firmware version migration (resets useCustomWWW on update/downgrade)
     SYSTEM_check_firmware_migration();
 
@@ -196,6 +209,13 @@ void app_main(void)
     }
 
     SYSTEM_init_system(&GLOBAL_STATE);
+    asic_stats_init();
+    net_ping_reset();
+    GLOBAL_STATE.VR.mode = nvs_config_get_u16(NVS_CONFIG_VR_MODE);
+    GLOBAL_STATE.VR.base_hz = nvs_config_get_u16(NVS_CONFIG_VR_FREQUENCY);
+    autotune_init(&GLOBAL_STATE);
+    github_update_init(&GLOBAL_STATE);
+    stratum_socket_set_keepalive(nvs_config_get_bool(NVS_CONFIG_STRATUM_KEEPALIVE));
     if (scoreboard_init(&GLOBAL_STATE.SYSTEM_MODULE.scoreboard) != ESP_OK) {
         ESP_LOGE(TAG, "Failed to init scoreboard");
     }
@@ -234,6 +254,10 @@ void app_main(void)
             if (xTaskCreate(FAN_CONTROLLER_task, "fan_controller", 8192, (void *) &GLOBAL_STATE, 8, NULL) != pdPASS) {
                 ESP_LOGE(TAG, "Error creating fan controller task");
             }
+            // Writes to flash, so its stack has to be internal memory
+            if (xTaskCreate(autotune_task, "autotune", 4608, NULL, 3, NULL) != pdPASS) {
+                ESP_LOGE(TAG, "Error creating auto tuner task");
+            }
         }
     } else {
         ESP_LOGE(TAG, "Critical peripheral initialization failure (%s). Entering degraded mode.",
@@ -265,7 +289,9 @@ void app_main(void)
     // idempotent and only takes effect once the AP is actually enabled.
     int setup_ble_grace_ms = 0;
     while (!GLOBAL_STATE.SYSTEM_MODULE.is_connected) {
-        if (GLOBAL_STATE.SYSTEM_MODULE.ap_enabled && setup_ble_grace_ms >= 5000) {
+        // Only for a miner without Wi-Fi settings: this service has no password.
+        if (GLOBAL_STATE.SYSTEM_MODULE.ap_enabled && setup_ble_grace_ms >= 5000 &&
+            GLOBAL_STATE.SYSTEM_MODULE.ap_password[0] == '\0') {
             setup_ble_start(&GLOBAL_STATE);
         }
         setup_ble_grace_ms += 100;
@@ -289,10 +315,10 @@ void app_main(void)
             self_test_show_message(&GLOBAL_STATE, GLOBAL_STATE.SYSTEM_MODULE.asic_status);
             system_init_ret = ESP_FAIL;
         } else {
-            if (xTaskCreate(create_jobs_task, "stratum miner", 8192, (void *) &GLOBAL_STATE, 20, &GLOBAL_STATE.create_jobs_task_handle) != pdPASS) {
+            if (xTaskCreatePinnedToCore(create_jobs_task, "stratum miner", 8192, (void *) &GLOBAL_STATE, 20, &GLOBAL_STATE.create_jobs_task_handle, MINING_CORE) != pdPASS) {
                 ESP_LOGE(TAG, "Error creating stratum miner task");
             }
-            if (xTaskCreate(ASIC_result_task, "asic result", 8192, (void *) &GLOBAL_STATE, 15, NULL) != pdPASS) {
+            if (xTaskCreatePinnedToCore(ASIC_result_task, "asic result", 8192, (void *) &GLOBAL_STATE, 15, NULL, MINING_CORE) != pdPASS) {
                 ESP_LOGE(TAG, "Error creating asic result task");
             }
 
@@ -312,8 +338,11 @@ void app_main(void)
                 log_sntp_status();
             }
         }
-        if (xTaskCreateWithCaps(stratum_task, "stratum", 16384, (void *) &GLOBAL_STATE, 16, NULL, MALLOC_CAP_SPIRAM) != pdPASS) {
+        if (xTaskCreatePinnedToCoreWithCaps(stratum_task, "stratum", 16384, (void *) &GLOBAL_STATE, 16, NULL, MINING_CORE, MALLOC_CAP_SPIRAM) != pdPASS) {
             ESP_LOGE(TAG, "Error creating stratum task");
+        }
+        if (xTaskCreateWithCaps(net_ping_task, "net_ping", 4096, (void *) &GLOBAL_STATE, 6, NULL, MALLOC_CAP_SPIRAM) != pdPASS) {
+            ESP_LOGE(TAG, "Error creating ping task");
         }
     }
 

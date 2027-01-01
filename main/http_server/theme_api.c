@@ -43,7 +43,7 @@ esp_err_t theme_post_handler(httpd_req_t *req)
     }
     content[ret] = '\0';
 
-    cJSON *root = cJSON_Parse(content);
+    cJSON *root = HTTP_json_depth_ok(content) ? cJSON_Parse(content) : NULL;
     if (!root) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid JSON");
         return ESP_FAIL;

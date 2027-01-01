@@ -1,3 +1,4 @@
+#include <stdatomic.h>
 #include "stratum_socket.h"
 
 #include "esp_log.h"
@@ -229,6 +230,13 @@ esp_err_t stratum_socket_resolve_preferred(const char *hostname, uint16_t port, 
     return err;
 }
 
+static atomic_bool s_keepalive = true;
+
+void stratum_socket_set_keepalive(bool on)
+{
+    atomic_store(&s_keepalive, on);
+}
+
 void stratum_socket_set_options(esp_transport_handle_t transport)
 {
     int sock = esp_transport_get_socket(transport);
@@ -264,13 +272,15 @@ void stratum_socket_set_options(esp_transport_handle_t transport)
         ESP_LOGE(TAG, "Failed to set IP_TOS");
     }
 
-    // Keepalive
-    int keepalive = 1;
+    // Keepalive finds a dead connection while the pool is silent
+    int keepalive = atomic_load(&s_keepalive);
     if (setsockopt(sock, SOL_SOCKET, SO_KEEPALIVE, &keepalive, sizeof(keepalive)) < 0) {
         ESP_LOGE(TAG, "Failed to set SO_KEEPALIVE");
     }
-    int keepidle = 60;  // seconds before sending keepalive probes
-    int keepintvl = 10; // seconds between keepalive probes
+    ESP_LOGI(TAG, "Keep alive %s", keepalive ? "on" : "off");
+    if (!keepalive) return;
+    int keepidle = 20;  // seconds before sending keepalive probes
+    int keepintvl = 5;  // seconds between keepalive probes
     int keepcnt = 3;    // number of keepalive probes before dropping
     if (setsockopt(sock, IPPROTO_TCP, TCP_KEEPIDLE, &keepidle, sizeof(keepidle)) < 0) {
         ESP_LOGE(TAG, "Failed to set TCP_KEEPIDLE");

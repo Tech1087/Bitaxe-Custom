@@ -15,11 +15,12 @@
 #include "global_state.h"
 #include "device_config.h"
 #include "frequency_transition_bmXX.h"
+#include "vr_frequency.h"
 
 static const char *TAG = "asic";
 
 static uint32_t s_active_hcn;
-static bool asic_apply_nonce_space(GlobalState *GLOBAL_STATE);
+static bool asic_apply_nonce_space(GlobalState *GLOBAL_STATE, float freq);
 
 uint8_t ASIC_init(GlobalState * GLOBAL_STATE)
 {
@@ -49,7 +50,7 @@ uint8_t ASIC_init(GlobalState * GLOBAL_STATE)
     if (chip_count == 0) {
         return 0;
     }
-    if (!asic_apply_nonce_space(GLOBAL_STATE)) {
+    if (!asic_apply_nonce_space(GLOBAL_STATE, GLOBAL_STATE->POWER_MANAGEMENT_MODULE.actual_frequency)) {
         return 0;
     }
     return chip_count;
@@ -142,6 +143,14 @@ void ASIC_set_version_mask(GlobalState * GLOBAL_STATE, uint32_t mask)
 
 void ASIC_set_frequency(GlobalState * GLOBAL_STATE)
 {
+    // Going up, shorten the version slice for the target clock before the ramp.
+    // Otherwise the faster cores run past their nonce range until the ramp ends,
+    // repeat nonces and produce duplicate shares. Going down it is safe to wait.
+    float target = GLOBAL_STATE->POWER_MANAGEMENT_MODULE.frequency_value;
+    if (s_active_hcn > 0 && target > GLOBAL_STATE->POWER_MANAGEMENT_MODULE.actual_frequency) {
+        (void)asic_apply_nonce_space(GLOBAL_STATE, target);
+    }
+
     switch (GLOBAL_STATE->DEVICE_CONFIG.family.asic.id) {
         case BM1397:
             do_frequency_transition(GLOBAL_STATE, BM1397_send_hash_frequency);
@@ -162,15 +171,22 @@ void ASIC_set_frequency(GlobalState * GLOBAL_STATE)
             ESP_LOGE(TAG, "Unknown ASIC id %d — cannot set frequency", GLOBAL_STATE->DEVICE_CONFIG.family.asic.id);
             return;
     }
-    (void)asic_apply_nonce_space(GLOBAL_STATE);
+    (void)asic_apply_nonce_space(GLOBAL_STATE, GLOBAL_STATE->POWER_MANAGEMENT_MODULE.actual_frequency);
 }
 
-static bool asic_apply_nonce_space(GlobalState * GLOBAL_STATE)
+void ASIC_apply_version_rolling(GlobalState * GLOBAL_STATE)
+{
+    if (!GLOBAL_STATE || !GLOBAL_STATE->ASIC_initalized) {
+        return;
+    }
+    (void)asic_apply_nonce_space(GLOBAL_STATE, GLOBAL_STATE->POWER_MANAGEMENT_MODULE.actual_frequency);
+}
+
+static bool asic_apply_nonce_space(GlobalState * GLOBAL_STATE, float freq)
 {
     const AsicConfig *asic = &GLOBAL_STATE->DEVICE_CONFIG.family.asic;
     int asic_count = GLOBAL_STATE->DEVICE_CONFIG.family.asic_count;
     uint16_t stride = bm_address_stride(asic->addr_space, asic->max_addr_stride, asic_count);
-    float freq = GLOBAL_STATE->POWER_MANAGEMENT_MODULE.actual_frequency;
 
     if (asic->id == BM1397) {
         s_active_hcn = 0;
@@ -185,6 +201,13 @@ static bool asic_apply_nonce_space(GlobalState * GLOBAL_STATE)
     if (hcn == 0) {
         ESP_LOGE(TAG, "Failed to compute HCN for %s", asic->name);
         return false;
+    }
+
+    vr_state_t *vr = &GLOBAL_STATE->VR;
+    vr->full_sweep_reg = hcn;
+    if (asic->id != BM1373) {
+        vr->reference_mhz = asic->default_frequency_mhz;
+        hcn = vr_select_reg(vr, freq, hcn, vr_min_reg(asic->small_core_count, asic->core_count), &vr->limited);
     }
 
     switch (asic->id) {
@@ -208,6 +231,7 @@ static bool asic_apply_nonce_space(GlobalState * GLOBAL_STATE)
     }
 
     s_active_hcn = hcn;
+    vr->active_reg = hcn;
     ESP_LOGI(TAG, "%s x%d: %u cores (%u small), stride %u/%u, HCN 0x%08" PRIX32 " (%" PRIu32 ") @ %.1f MHz",
              asic->name, asic_count, asic->core_count, asic->small_core_count,
              stride, asic->addr_space, hcn, hcn, freq);

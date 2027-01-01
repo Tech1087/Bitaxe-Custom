@@ -21,6 +21,17 @@ typedef struct {
     wifi_auth_mode_t authmode;
 } wifi_ap_record_simple_t;
 
+typedef struct {
+    uint8_t bssid[6];
+    uint8_t channel;
+    int8_t rssi;
+    wifi_auth_mode_t authmode;
+    const char *phy;
+} wifi_link_info_t;
+
+// Details of the present connection. Returns false when not connected.
+bool wifi_get_link_info(wifi_link_info_t *info);
+
 void toggle_wifi_softap(void);
 void wifi_init(GlobalState * GLOBAL_STATE);
 esp_err_t wifi_apply_hostname(const char *hostname);

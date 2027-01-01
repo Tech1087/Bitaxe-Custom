@@ -19,11 +19,19 @@
 #include <esp_heap_caps.h>
 #include "esp_transport_ssl.h"
 #include "freertos/task.h"
+#include "esp_attr.h"
+#include "mining.h"
+#include "asic_stats.h"
+#include "share_recovery.h"
 
 static const char *TAG = "stratum_v1";
 
 static sv1_conn_t *s_v1_conns[MAX_POOLS] = {0};
 static pthread_mutex_t s_v1_conn_mutex = PTHREAD_MUTEX_INITIALIZER;
+static EXT_RAM_BSS_ATTR share_recovery_t s_recovery[MAX_POOLS]; // guarded by s_v1_conn_mutex
+#define MAX_RESUME_FAILURES 3
+static uint8_t s_resume_failures[MAX_POOLS];
+
 static bool add_active_job_id(char active_job_ids[][MAX_JOB_ID_LEN], int *count, const char *job_id)
 {
     for (int i = 0; i < *count; i++) {
@@ -74,6 +82,64 @@ static void stratum_v1_reset_uid(sv1_conn_t *conn)
     pthread_mutex_unlock(&s_v1_conn_mutex);
 }
 
+static sr_share_t make_recovery_share(const asic_job_t *job, uint32_t nonce, uint32_t rolled_version, uint32_t version_bits)
+{
+    sr_share_t share = {
+        .ntime = job->ntime,
+        .nonce = nonce,
+        .version_bits = version_bits,
+        .found_us = esp_timer_get_time(),
+    };
+    strlcpy(share.job_id, job->job_id, sizeof(share.job_id));
+    strlcpy(share.extranonce2, job->extranonce2, sizeof(share.extranonce2));
+    uint8_t hash[32];
+    if (mining_nonce_hash(job, nonce, rolled_version, hash)) {
+        share.difficulty = target_to_diff(hash);
+    }
+    return share;
+}
+
+void stratum_v1_forget_session(uint16_t pool_idx)
+{
+    if (pool_idx >= MAX_POOLS) return;
+    pthread_mutex_lock(&s_v1_conn_mutex);
+    sr_forget(&s_recovery[pool_idx]);
+    pthread_mutex_unlock(&s_v1_conn_mutex);
+}
+
+void stratum_v1_get_recovery_stats(stratum_v1_recovery_stats_t *out)
+{
+    memset(out, 0, sizeof(*out));
+    pthread_mutex_lock(&s_v1_conn_mutex);
+    for (int i = 0; i < MAX_POOLS; i++) {
+        out->held += s_recovery[i].total_held;
+        out->replayed += s_recovery[i].total_replayed;
+        out->discarded += s_recovery[i].total_discarded;
+        out->resumed += s_recovery[i].sessions_resumed;
+    }
+    pthread_mutex_unlock(&s_v1_conn_mutex);
+}
+
+// Sends the shares that the last connection loss left behind. Runs once the pool
+// has accepted the login and sent work, so shares for an old block are gone.
+static void replay_held_shares(uint16_t pool_idx, sv1_conn_t *conn)
+{
+    pthread_mutex_lock(&s_v1_conn_mutex);
+    if (conn->authorized && conn->got_work && conn->transport) {
+        sr_share_t share;
+        while (sr_take(&s_recovery[pool_idx], &share, esp_timer_get_time())) {
+            share.uid = conn->send_uid++;
+            ESP_LOGI(TAG, "Sending recovered share for job %s (difficulty %.0f)", share.job_id, share.difficulty);
+            if (STRATUM_V1_submit_share(conn->transport, share.uid, conn->user, share.job_id, share.extranonce2,
+                                        share.ntime, share.nonce, share.version_bits, NULL) < 0) {
+                break;
+            }
+            sr_on_sent(&s_recovery[pool_idx], &share);
+        }
+    }
+    pthread_mutex_unlock(&s_v1_conn_mutex);
+}
+
 int stratum_v1_submit_share(GlobalState *GLOBAL_STATE, const asic_job_t *active_job,
                             uint32_t nonce, uint32_t rolled_version, uint64_t *sent_time_us)
 {
@@ -82,8 +148,19 @@ int stratum_v1_submit_share(GlobalState *GLOBAL_STATE, const asic_job_t *active_
 
     pthread_mutex_lock(&s_v1_conn_mutex);
     sv1_conn_t *conn = s_v1_conns[active_job->pool_id];
-    if (conn == NULL || conn->transport == NULL) {
+    share_recovery_t *recovery = &s_recovery[active_job->pool_id];
+    if (conn == NULL || conn->transport == NULL || !conn->got_work) {
+        // Between connections. Keep the share if the old session may still come back.
+        bool held = false;
+        if (recovery->closed_us != 0 || recovery->resumed) {
+            sr_share_t share = make_recovery_share(active_job, nonce, rolled_version, version_bits);
+            held = sr_hold(recovery, &share);
+        }
         pthread_mutex_unlock(&s_v1_conn_mutex);
+        if (held) {
+            ESP_LOGW(TAG, "Pool not connected, keeping share for job %s", active_job->job_id);
+            return 0;
+        }
         return -1;
     }
 
@@ -112,8 +189,19 @@ int stratum_v1_submit_share(GlobalState *GLOBAL_STATE, const asic_job_t *active_
             *sent_time_us = now;
         }
         POOL_notify_submitted_share(GLOBAL_STATE, active_job->pool_id);
+        sr_share_t share = make_recovery_share(active_job, nonce, rolled_version, version_bits);
+        share.uid = uid;
+        sr_on_sent(recovery, &share);
     } else {
         POOL_timing_record(GLOBAL_STATE, active_job->pool_id, (uint32_t)uid, 0);
+        sr_share_t share = make_recovery_share(active_job, nonce, rolled_version, version_bits);
+        if (sr_hold(recovery, &share)) {
+            ESP_LOGW(TAG, "Send failed, keeping share for job %s", active_job->job_id);
+        }
+        // The connection is broken. Wake the receive loop so it reconnects now
+        // instead of waiting for its timeout.
+        int sock = esp_transport_get_socket(conn->transport);
+        if (sock >= 0) shutdown(sock, SHUT_RDWR);
     }
     pthread_mutex_unlock(&s_v1_conn_mutex);
     return ret;
@@ -139,6 +227,7 @@ void stratum_v1_close_connection(GlobalState *GLOBAL_STATE, uint16_t pool_idx)
     pthread_mutex_lock(&s_v1_conn_mutex);
     sv1_conn_t *conn = s_v1_conns[pool_idx];
     s_v1_conns[pool_idx] = NULL;
+    sr_on_close(&s_recovery[pool_idx], esp_timer_get_time());
     pthread_mutex_unlock(&s_v1_conn_mutex);
 
     if (conn != NULL) {
@@ -269,8 +358,14 @@ esp_err_t stratum_v1_run(GlobalState *GLOBAL_STATE, uint16_t pool_idx, const str
     }
 
     int subscribe_message_id = stratum_get_next_uid(conn);
+    char resume_id[SR_SESSION_ID_LEN] = {0};
+    pthread_mutex_lock(&s_v1_conn_mutex);
+    const char *old_id = sr_resume_id(&s_recovery[pool_idx], esp_timer_get_time());
+    if (old_id) strlcpy(resume_id, old_id, sizeof(resume_id));
+    pthread_mutex_unlock(&s_v1_conn_mutex);
+    bool subscribed = false;
     // mining.subscribe - ID: 2
-    if (STRATUM_V1_subscribe(transport, subscribe_message_id, GLOBAL_STATE->DEVICE_CONFIG.family.asic.name) < 0) {
+    if (STRATUM_V1_subscribe(transport, subscribe_message_id, GLOBAL_STATE->DEVICE_CONFIG.family.asic.name, resume_id) < 0) {
         ESP_LOGE(TAG, "Failed to send mining.subscribe");
         stratum_set_pool_error(GLOBAL_STATE, pool_idx, "Connection lost");
         stratum_v1_close_connection(GLOBAL_STATE, pool_idx);
@@ -357,6 +452,11 @@ esp_err_t stratum_v1_run(GlobalState *GLOBAL_STATE, uint16_t pool_idx, const str
                     ESP_LOGW(TAG, "Ignoring duplicate notify for job %s", target_job->job_id);
                 } else {
                     conn->rx_stream.recv_timeout_ms = STRATUM_V1_RECV_TIMEOUT_MS;
+                    pthread_mutex_lock(&s_v1_conn_mutex);
+                    sr_on_work(&s_recovery[pool_idx], target_job->prev_hash);
+                    bool first_work = !conn->got_work;
+                    conn->got_work = true;
+                    pthread_mutex_unlock(&s_v1_conn_mutex);
                     POOL_notify_work_received(GLOBAL_STATE, pool_idx);
                     bool is_active_pool = stratum_check_primary_handover(GLOBAL_STATE, pool_idx);
                     int64_t notify_dt = esp_timer_get_time() - notify_start_us;
@@ -387,6 +487,7 @@ esp_err_t stratum_v1_run(GlobalState *GLOBAL_STATE, uint16_t pool_idx, const str
                                         eSetValueWithOverwrite);
                         }
                     }
+                    if (first_work) replay_held_shares(pool_idx, conn);
                 }
                 break;
             }
@@ -429,6 +530,19 @@ esp_err_t stratum_v1_run(GlobalState *GLOBAL_STATE, uint16_t pool_idx, const str
                 } else {
                     conn->extranonce1_len = 0;
                 }
+                pthread_mutex_lock(&s_v1_conn_mutex);
+                if (v1_msg.method == STRATUM_RESULT_SUBSCRIBE) {
+                    subscribed = true;
+                    if (sr_on_subscribed(&s_recovery[pool_idx], v1_msg.session_id, conn->extranonce1,
+                                         conn->extranonce1_len, conn->extranonce2_len)) {
+                        ESP_LOGI(TAG, "Pool resumed the previous session, %u share(s) waiting",
+                                 s_recovery[pool_idx].held_count);
+                    }
+                } else {
+                    sr_on_extranonce(&s_recovery[pool_idx], conn->extranonce1, conn->extranonce1_len,
+                                     conn->extranonce2_len);
+                }
+                pthread_mutex_unlock(&s_v1_conn_mutex);
                 ESP_LOGI(TAG, "Set extranonce: %s, extranonce_2_len: %d",
                          v1_msg.extranonce_str ? v1_msg.extranonce_str : "", conn->extranonce2_len);
                 break;
@@ -470,6 +584,9 @@ esp_err_t stratum_v1_run(GlobalState *GLOBAL_STATE, uint16_t pool_idx, const str
                     if (v1_msg.response_success) {
                         ESP_LOGI(TAG, "setup message accepted");
                         if (v1_msg.message_id == authorize_message_id) {
+                            asic_stats_on_pool_connect();
+                            conn->authorized = true;
+                            replay_held_shares(pool_idx, conn);
                             if (difficulty > 0) {
                                 suggest_diff_message_id = stratum_get_next_uid(conn);
                                 pthread_mutex_lock(&s_v1_conn_mutex);
@@ -496,6 +613,15 @@ esp_err_t stratum_v1_run(GlobalState *GLOBAL_STATE, uint16_t pool_idx, const str
                         }
                     }
                 } else if (v1_msg.message_id > 0) {
+                    pthread_mutex_lock(&s_v1_conn_mutex);
+                    bool recovered = sr_on_answer(&s_recovery[pool_idx], v1_msg.message_id);
+                    pthread_mutex_unlock(&s_v1_conn_mutex);
+                    if (recovered && !v1_msg.response_success) {
+                        // The pool may have received it before the connection
+                        // dropped, so this is not counted as a rejected share.
+                        ESP_LOGI(TAG, "Recovered share not needed: %s", v1_msg.error_str ? v1_msg.error_str : "refused");
+                        break;
+                    }
                     float response_time_ms = POOL_timing_calculate_ms(GLOBAL_STATE, pool_idx, (uint32_t)v1_msg.message_id, (uint64_t)receive_time_us);
                     if (v1_msg.response_success) {
                         if (response_time_ms >= 0) {
@@ -527,6 +653,15 @@ esp_err_t stratum_v1_run(GlobalState *GLOBAL_STATE, uint16_t pool_idx, const str
         }
     }
 
+    if (subscribed) {
+        s_resume_failures[pool_idx] = 0;
+    } else if (resume_id[0] != '\0' && ++s_resume_failures[pool_idx] >= MAX_RESUME_FAILURES) {
+        // One hang-up is usually a pool that is still restarting. After several,
+        // the pool may not like the resume request, so use a plain one next time.
+        s_resume_failures[pool_idx] = 0;
+        ESP_LOGW(TAG, "No answer to the session resume request, starting a new session next time");
+        stratum_v1_forget_session(pool_idx);
+    }
     STRATUM_V1_reset_message(&v1_msg);
     stratum_v1_close_connection(GLOBAL_STATE, pool_idx);
     return run_result;

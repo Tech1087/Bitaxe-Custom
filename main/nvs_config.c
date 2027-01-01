@@ -16,6 +16,7 @@
 #include "display.h"
 #include "theme_api.h"
 #include "scoreboard.h"
+#include "vr_frequency.h"
 #include "cJSON.h"
 #include "utils.h"
 
@@ -57,6 +58,7 @@ static Settings settings[NVS_CONFIG_COUNT] = {
     [NVS_CONFIG_OTA_BUTTON_REQUIRED]                   = {.nvs_key_name = "otabtnreq",       .type = TYPE_BOOL,  .default_value = {.b = true},                                          .rest_name = "otaButtonRequired",                  .min = 0,  .max = 1},
     [NVS_CONFIG_WIFI_SSID]                             = {.nvs_key_name = "wifissid",        .type = TYPE_STR,   .default_value = {.str = (char *)CONFIG_ESP_WIFI_SSID},                .rest_name = "ssid",                               .min = 1,  .max = 32},
     [NVS_CONFIG_WIFI_PASS]                             = {.nvs_key_name = "wifipass",        .type = TYPE_STR,   .default_value = {.str = (char *)CONFIG_ESP_WIFI_PASSWORD},            .rest_name = "wifiPass",                           .min = 0,  .max = 63},
+    [NVS_CONFIG_AP_PASS]                               = {.nvs_key_name = "appass",          .type = TYPE_STR,   .default_value = {.str = ""},                                          .rest_name = "apPassword",                         .min = 8,  .max = 63},
     [NVS_CONFIG_HOSTNAME]                              = {.nvs_key_name = "hostname",        .type = TYPE_STR,   .default_value = {.str = (char *)CONFIG_LWIP_LOCAL_HOSTNAME},          .rest_name = "hostname",                           .min = 1,  .max = 32},
     [NVS_CONFIG_USE_NTP]                               = {.nvs_key_name = "usentp",          .type = TYPE_BOOL,  .default_value = {.b = false},                                         .rest_name = "useNTP",                             .min = 0,  .max = 1},
     [NVS_CONFIG_AXEOS_PASSWORD]                        = {.nvs_key_name = "axeospassword",   .type = TYPE_STR,   .default_value = {.str = ""},                                          .rest_name = "axeosPassword",                      .min = 0,  .max = 64},
@@ -69,6 +71,10 @@ static Settings settings[NVS_CONFIG_COUNT] = {
     [NVS_CONFIG_ASIC_VOLTAGE]                          = {.nvs_key_name = "asicvoltage",     .type = TYPE_U16,   .default_value = {.u16 = CONFIG_ASIC_VOLTAGE},                         .rest_name = "coreVoltage",                        .min = 1,  .max = UINT16_MAX},
     [NVS_CONFIG_OVERCLOCK_ENABLED]                     = {.nvs_key_name = "oc_enabled",      .type = TYPE_BOOL,                                                                         .rest_name = "overclockEnabled",                   .min = 0,  .max = 1},
     
+    [NVS_CONFIG_VR_MODE]                               = {.nvs_key_name = "vrmode",          .type = TYPE_U16,   .default_value = {.u16 = VR_MODE_AUTO},                                .rest_name = "vrMode",                             .min = 0,  .max = VR_MODE_COUNT - 1},
+    [NVS_CONFIG_VR_FREQUENCY]                          = {.nvs_key_name = "vrfrequency",     .type = TYPE_U16,   .default_value = {.u16 = VR_DEFAULT_HZ},                               .rest_name = "vrFrequency",                        .min = 100, .max = 60000},
+    [NVS_CONFIG_STRATUM_KEEPALIVE]                     = {.nvs_key_name = "keepalive",       .type = TYPE_BOOL,  .default_value = {.b = true},                                          .rest_name = "stratumKeepAlive",                   .min = 0,  .max = 1},
+
     [NVS_CONFIG_DISPLAY]                               = {.nvs_key_name = "display",         .type = TYPE_STR,   .default_value = {.str = DEFAULT_DISPLAY},                             .rest_name = "display",                            .min = 0,  .max = NVS_STR_LIMIT},
     [NVS_CONFIG_ROTATION]                              = {.nvs_key_name = "rotation",        .type = TYPE_U16,                                                                          .rest_name = "rotation",                           .min = 0,  .max = 270},
     [NVS_CONFIG_INVERT_SCREEN]                         = {.nvs_key_name = "invertscreen",    .type = TYPE_BOOL,                                                                         .rest_name = "invertscreen",                       .min = 0,  .max = 1},

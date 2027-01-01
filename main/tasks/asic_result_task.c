@@ -11,6 +11,7 @@
 #include "freertos/task.h"
 #include "scoreboard.h"
 #include "self_test.h"
+#include "asic_stats.h"
 
 static const char *TAG = "asic_result";
 
@@ -55,6 +56,20 @@ void ASIC_result_task(void *pvParameters)
         nbits_to_target(job->nbits, network_target);
         bool is_block = uint256_lte(hash_result, network_target);
 
+        double nonce_diff = target_to_diff(hash_result);
+        bool is_duplicate = asic_stats_on_nonce(GLOBAL_STATE, asic_result->core_id, asic_result->small_core_id,
+                                                hash_result, nonce_diff);
+
+        // The chip can report the same result twice. A pool rejects the second
+        // one, so it is not sent. A block candidate always goes out.
+        if (is_duplicate && !is_block) {
+            if (is_share) {
+                asic_stats_on_duplicate_share_blocked();
+                ESP_LOGW(TAG, "Duplicate share not sent (job %s, nonce %08" PRIX32 ")", job->job_id, asic_result->nonce);
+            }
+            continue;
+        }
+
         // 2. Submit if it meets share or block target IMMEDIATELY
         if (is_share || is_block) {
             uint64_t sent_time_us = 0;
@@ -67,8 +82,6 @@ void ASIC_result_task(void *pvParameters)
         }
 
         // 3. Telemetry & Display (deferred after submission)
-        double nonce_diff = target_to_diff(hash_result);
-
         SYSTEM_notify_found_nonce(GLOBAL_STATE, nonce_diff, is_block);
 
         uint32_t version_bits = asic_result->rolled_version & job->version_mask;

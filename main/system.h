@@ -14,6 +14,8 @@ void SYSTEM_reset_custom_www(void);
 void SYSTEM_init_system(GlobalState * GLOBAL_STATE);
 void SYSTEM_init_versions(GlobalState * GLOBAL_STATE);
 void SYSTEM_init_partitions(GlobalState * GLOBAL_STATE);
+// Reads the slots again after one was cleared
+void SYSTEM_refresh_partitions(void);
 esp_err_t SYSTEM_init_peripherals(GlobalState * GLOBAL_STATE);
 
 void SYSTEM_notify_found_nonce(GlobalState * GLOBAL_STATE, double diff, bool is_block);

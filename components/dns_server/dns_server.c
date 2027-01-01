@@ -231,7 +231,7 @@ void dns_server_task(void * pvParameters)
         ESP_LOGI(TAG, "Socket bound, port %d", DNS_PORT);
 
         while (handle->started) {
-            ESP_LOGI(TAG, "Waiting for data");
+            ESP_LOGD(TAG, "Waiting for data");
             struct sockaddr_in6 source_addr; // Large enough for both IPv4 or IPv6
             socklen_t socklen = sizeof(source_addr);
             int len = recvfrom(sock, rx_buffer, sizeof(rx_buffer) - 1, 0, (struct sockaddr *) &source_addr, &socklen);
@@ -244,6 +244,12 @@ void dns_server_task(void * pvParameters)
             }
             // Data received
             else {
+                // This only serves the setup hotspot. Stay silent on the home network.
+                esp_netif_t *ap_netif = esp_netif_get_handle_from_ifkey("WIFI_AP_DEF");
+                if (ap_netif == NULL || !esp_netif_is_netif_up(ap_netif)) {
+                    continue;
+                }
+
                 // Get the sender's ip address as string
                 if (source_addr.sin6_family == PF_INET) {
                     inet_ntoa_r(((struct sockaddr_in *) &source_addr)->sin_addr.s_addr, addr_str, sizeof(addr_str) - 1);

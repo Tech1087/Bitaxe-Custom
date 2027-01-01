@@ -19,6 +19,7 @@
 
 #include "driver/gpio.h"
 #include "esp_app_desc.h"
+#include "firmware_info.h"
 #include "esp_timer.h"
 #include "esp_heap_caps.h"
 
@@ -650,9 +651,17 @@ double SYSTEM_noinit_get_total_log2_work()
     return 64.0 + log2(high_plus_fraction);
 }
 
+static GlobalState * partitions_owner;
+
+void SYSTEM_refresh_partitions(void)
+{
+    SYSTEM_init_partitions(partitions_owner);
+}
+
 void SYSTEM_init_partitions(GlobalState * GLOBAL_STATE) {
     if (!GLOBAL_STATE) return;
     SystemModule *module = &GLOBAL_STATE->SYSTEM_MODULE;
+    partitions_owner = GLOBAL_STATE;
     module->cached_partitions_count = 0;
     const esp_partition_t *running = esp_ota_get_running_partition();
     esp_partition_iterator_t it = esp_partition_find(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY, NULL);
@@ -667,11 +676,13 @@ void SYSTEM_init_partitions(GlobalState * GLOBAL_STATE) {
             cp->version[0] = '\0';
             cp->compileDate[0] = '\0';
             cp->compileTime[0] = '\0';
+            cp->base[0] = '\0';
             cp->usagePercent = -1;
 
             esp_app_desc_t app_desc;
             if (esp_ota_get_partition_description(p, &app_desc) == ESP_OK) {
                 snprintf(cp->version, sizeof(cp->version), "%s", app_desc.version);
+                firmware_slot_base(p, cp->base, sizeof(cp->base));
                 snprintf(cp->compileDate, sizeof(cp->compileDate), "%s", app_desc.date);
                 snprintf(cp->compileTime, sizeof(cp->compileTime), "%s", app_desc.time);
                 

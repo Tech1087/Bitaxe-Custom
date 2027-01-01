@@ -19,6 +19,10 @@ void stratum_notify_pool_modified(GlobalState *gs, uint16_t pool_idx);
 // Notify stratum task that primary/secondary pool index or fallback toggle was changed.
 void stratum_notify_pool_selection_changed(GlobalState *gs);
 
+// Call after Wi-Fi came back. A long outage leaves the old connection waiting for
+// slow TCP retries, so it is replaced at once.
+void stratum_notify_network_restored(uint32_t outage_ms);
+
 // Abort active stratum connection immediately for the given pool.
 void stratum_abort_pool(uint16_t pool_idx);
 

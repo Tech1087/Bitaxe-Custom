@@ -18,22 +18,18 @@
 #include "stratum_task.h"
 #include "system.h"
 #include "ota_api.h"
+#include "ota_install.h"
+#include "firmware_info.h"
+#include "update_guard.h"
 
 static const char *TAG = "ota_api";
 
 #define OTA_RECV_MAX_TIMEOUTS 3
-#define OTA_BLOCK_SIZE 65536
 
 _Static_assert(OTA_BLOCK_SIZE >= sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t) + sizeof(esp_app_desc_t),
                "OTA_BLOCK_SIZE must be large enough to hold the ESP image header and app description");
 
-typedef struct {
-    uint8_t **blocks;
-    size_t count;
-    size_t total_len;
-} ota_blocks_t;
-
-static void ota_blocks_free(ota_blocks_t *b)
+void ota_blocks_free(ota_blocks_t *b)
 {
     if (!b || !b->blocks) return;
     for (size_t i = 0; i < b->count; i++) {
@@ -45,7 +41,7 @@ static void ota_blocks_free(ota_blocks_t *b)
     b->total_len = 0;
 }
 
-static bool ota_blocks_alloc(ota_blocks_t *b, size_t total_len)
+bool ota_blocks_alloc(ota_blocks_t *b, size_t total_len)
 {
     memset(b, 0, sizeof(*b));
     if (total_len == 0 || !esp_psram_is_initialized()) return false;
@@ -148,6 +144,93 @@ static esp_err_t ota_recv_into_psram(httpd_req_t *req, ota_blocks_t *b,
     return ESP_OK;
 }
 
+static void ota_set_status(GlobalState *GLOBAL_STATE, int percent, const char *format)
+{
+    GLOBAL_STATE->SYSTEM_MODULE.firmware_update_percent = percent;
+    snprintf(GLOBAL_STATE->SYSTEM_MODULE.firmware_update_status,
+             sizeof(GLOBAL_STATE->SYSTEM_MODULE.firmware_update_status), format, percent);
+}
+
+static const char *check_image(const ota_blocks_t *b, bool *is_custom)
+{
+    const uint8_t *data = b->blocks[0];
+    const size_t desc_offset = sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t);
+    esp_image_header_t header;
+    esp_app_desc_t desc;
+    if (b->total_len < desc_offset + sizeof(desc)) return "Invalid firmware binary format";
+    memcpy(&header, data, sizeof(header));
+    memcpy(&desc, data + desc_offset, sizeof(desc));
+    if (header.magic != ESP_IMAGE_HEADER_MAGIC) return "Invalid firmware binary format";
+    if (header.chip_id != ESP_CHIP_ID_ESP32S3) return "That firmware is for a different processor";
+    if (desc.magic_word != ESP_APP_DESC_MAGIC_WORD) return "Invalid firmware app description";
+    desc.project_name[sizeof(desc.project_name) - 1] = desc.version[sizeof(desc.version) - 1] = '\0';
+    *is_custom = firmware_image_is_custom(data, MIN(b->total_len, (size_t)OTA_BLOCK_SIZE));
+    ESP_LOGI(TAG, "Firmware image: project '%s', version '%s', %s", desc.project_name, desc.version,
+             *is_custom ? "Bitaxe-Custom" : "original");
+    return NULL;
+}
+
+esp_err_t ota_install(GlobalState *GLOBAL_STATE, ota_blocks_t *b, const char **error)
+{
+    bool is_custom = false;
+    snprintf(GLOBAL_STATE->SYSTEM_MODULE.firmware_update_status,
+             sizeof(GLOBAL_STATE->SYSTEM_MODULE.firmware_update_status), "Validating...");
+    *error = check_image(b, &is_custom);
+    const esp_partition_t *slot = esp_ota_get_next_update_partition(NULL);
+    if (!*error && (slot == NULL || b->total_len > slot->size)) *error = "The firmware does not fit into the free slot";
+    if (*error) {
+        ESP_LOGE(TAG, "Not installed: %s", *error);
+        ota_blocks_free(b);
+        ota_finish_failed_status(GLOBAL_STATE, "Invalid Image");
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    bool was_mining_paused = ota_pause_mining(GLOBAL_STATE);
+    ota_set_status(GLOBAL_STATE, 0, "Erasing flash...");
+
+    esp_ota_handle_t handle;
+    if (esp_ota_begin(slot, b->total_len, &handle) != ESP_OK) {
+        ota_blocks_free(b);
+        ota_restore_after_failure(GLOBAL_STATE, was_mining_paused, "Erase Error");
+        *error = "Failed to begin OTA erase";
+        return ESP_FAIL;
+    }
+
+    size_t total = b->total_len, written = 0;
+    for (size_t i = 0; i < b->count; i++) {
+        size_t chunk = MIN((size_t)OTA_BLOCK_SIZE, total - written);
+        if (esp_ota_write(handle, b->blocks[i], chunk) != ESP_OK) {
+            esp_ota_abort(handle);
+            ota_blocks_free(b);
+            ota_restore_after_failure(GLOBAL_STATE, was_mining_paused, "Write Error");
+            *error = "Write Error";
+            return ESP_FAIL;
+        }
+        free(b->blocks[i]);
+        b->blocks[i] = NULL;
+        written += chunk;
+        ota_set_status(GLOBAL_STATE, (int)(written * 100ULL / total), "Flashing (%d%%)");
+        vTaskDelay(1);
+    }
+    ota_blocks_free(b);
+
+    /* esp_ota_end checks the image's own checksum as it now is in flash. An original
+     * image knows nothing of the guard, so only a Bitaxe-Custom image is put on trial. */
+    bool ok = esp_ota_end(handle) == ESP_OK;
+    if (ok && is_custom) update_guard_begin();
+    else update_guard_cancel();
+    if (!ok || esp_ota_set_boot_partition(slot) != ESP_OK) {
+        update_guard_cancel();
+        ota_restore_after_failure(GLOBAL_STATE, was_mining_paused, "Activation Error");
+        *error = "Validation / Activation Error";
+        return ESP_FAIL;
+    }
+    ota_set_status(GLOBAL_STATE, 100, "Rebooting...");
+    // The new firmware starts with the web interface that belongs to it
+    SYSTEM_reset_custom_www();
+    return ESP_OK;
+}
+
 esp_err_t POST_OTA_update(httpd_req_t *req)
 {
     GlobalState *GLOBAL_STATE = (GlobalState *)httpd_get_global_user_ctx(req->handle);
@@ -210,93 +293,14 @@ esp_err_t POST_OTA_update(httpd_req_t *req)
         return ESP_FAIL;
     }
 
-    // Phase 2: Validate Image Magic & Header in PSRAM (always fits within blocks[0])
-    snprintf(GLOBAL_STATE->SYSTEM_MODULE.firmware_update_status,
-             sizeof(GLOBAL_STATE->SYSTEM_MODULE.firmware_update_status), "Validating...");
-
-    const uint8_t *hdr_block = ota_blocks.blocks[0];
-    if (content_len < sizeof(esp_image_header_t) || hdr_block[0] != ESP_IMAGE_HEADER_MAGIC) {
-        ESP_LOGE(TAG, "Validation failed: Invalid ESP image header magic (0x%02x)", hdr_block[0]);
-        ota_blocks_free(&ota_blocks);
-        ota_finish_failed_status(GLOBAL_STATE, "Invalid Image");
-        HTTP_send_json_error(req, "400 Bad Request", "Invalid firmware binary format");
+    const char *error;
+    esp_err_t res = ota_install(GLOBAL_STATE, &ota_blocks, &error);
+    if (res != ESP_OK) {
+        HTTP_send_json_error(req, res == ESP_ERR_INVALID_ARG ? "400 Bad Request" : "500 Internal Server Error", error);
         return ESP_OK;
     }
 
-    esp_app_desc_t app_desc;
-    size_t app_desc_offset = sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t);
-    if (content_len < app_desc_offset + sizeof(esp_app_desc_t)) {
-        ESP_LOGE(TAG, "Validation failed: Firmware image too small (%u bytes)", (unsigned int)content_len);
-        ota_blocks_free(&ota_blocks);
-        ota_finish_failed_status(GLOBAL_STATE, "Invalid Image");
-        HTTP_send_json_error(req, "400 Bad Request", "Invalid firmware binary format");
-        return ESP_OK;
-    }
-    memcpy(&app_desc, hdr_block + app_desc_offset, sizeof(esp_app_desc_t));
-    if (app_desc.magic_word != ESP_APP_DESC_MAGIC_WORD) {
-        ESP_LOGE(TAG, "Validation failed: Invalid app description magic (0x%08x)", (unsigned int)app_desc.magic_word);
-        ota_blocks_free(&ota_blocks);
-        ota_finish_failed_status(GLOBAL_STATE, "Invalid Image");
-        HTTP_send_json_error(req, "400 Bad Request", "Invalid firmware app description");
-        return ESP_OK;
-    }
-    ESP_LOGI(TAG, "Validated firmware image: project '%s', version '%s'", app_desc.project_name, app_desc.version);
-
-    // Phase 3: Flash Erase & Write (PSRAM -> Flash)
-    bool was_mining_paused = ota_pause_mining(GLOBAL_STATE);
-
-    GLOBAL_STATE->SYSTEM_MODULE.firmware_update_percent = 0;
-    snprintf(GLOBAL_STATE->SYSTEM_MODULE.firmware_update_status,
-             sizeof(GLOBAL_STATE->SYSTEM_MODULE.firmware_update_status), "Erasing flash...");
-
-    esp_ota_handle_t ota_handle;
-    if (esp_ota_begin(ota_partition, content_len, &ota_handle) != ESP_OK) {
-        ota_blocks_free(&ota_blocks);
-        ota_restore_after_failure(GLOBAL_STATE, was_mining_paused, "Erase Error");
-        HTTP_send_json_error(req, "500 Internal Server Error", "Failed to begin OTA erase");
-        return ESP_OK;
-    }
-
-    snprintf(GLOBAL_STATE->SYSTEM_MODULE.firmware_update_status,
-             sizeof(GLOBAL_STATE->SYSTEM_MODULE.firmware_update_status), "Flashing (0%%)");
-
-    size_t write_offset = 0;
-    for (size_t i = 0; i < ota_blocks.count; i++) {
-        size_t chunk_size = MIN((size_t)OTA_BLOCK_SIZE, content_len - write_offset);
-        if (esp_ota_write(ota_handle, (const void *)ota_blocks.blocks[i], chunk_size) != ESP_OK) {
-            esp_ota_abort(ota_handle);
-            ota_blocks_free(&ota_blocks);
-            ota_restore_after_failure(GLOBAL_STATE, was_mining_paused, "Write Error");
-            HTTP_send_json_error(req, "500 Internal Server Error", "Write Error");
-            return ESP_OK;
-        }
-        free(ota_blocks.blocks[i]);
-        ota_blocks.blocks[i] = NULL;
-
-        write_offset += chunk_size;
-        uint8_t flash_perc = (uint8_t)((write_offset * 100ULL) / content_len);
-        GLOBAL_STATE->SYSTEM_MODULE.firmware_update_percent = flash_perc;
-        snprintf(GLOBAL_STATE->SYSTEM_MODULE.firmware_update_status,
-                 sizeof(GLOBAL_STATE->SYSTEM_MODULE.firmware_update_status), "Flashing (%d%%)", flash_perc);
-        vTaskDelay(1);
-    }
-
-    ota_blocks_free(&ota_blocks);
-
-    if (esp_ota_end(ota_handle) != ESP_OK || esp_ota_set_boot_partition(ota_partition) != ESP_OK) {
-        ota_restore_after_failure(GLOBAL_STATE, was_mining_paused, "Activation Error");
-        HTTP_send_json_error(req, "500 Internal Server Error", "Validation / Activation Error");
-        return ESP_OK;
-    }
-
-    // Phase 4: Response & Reboot
-    GLOBAL_STATE->SYSTEM_MODULE.firmware_update_percent = 100;
-    snprintf(GLOBAL_STATE->SYSTEM_MODULE.firmware_update_status,
-             sizeof(GLOBAL_STATE->SYSTEM_MODULE.firmware_update_status), "Rebooting...");
-
-    // Reset custom WWW so the newly flashed firmware defaults to its matching embedded Web UI
-    SYSTEM_reset_custom_www();
-
+    // Response & Reboot
     httpd_resp_set_type(req, "text/plain");
     httpd_resp_sendstr(req, "Firmware update complete, rebooting now!\n");
     ESP_LOGI(TAG, "Restarting System because of Firmware update complete");

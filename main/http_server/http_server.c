@@ -1,5 +1,6 @@
 #include <pthread.h>
 #include <fcntl.h>
+#include <stdlib.h>
 #include <string.h>
 #include <limits.h>
 #include <sys/param.h>
@@ -35,6 +36,10 @@
 #include "connect.h"
 #include "statistics_task.h"
 #include "theme_api.h"
+#include "stratum_socket.h"
+#include "autotune_api.h"
+#include "github_update.h"
+#include "autotune.h"
 #include "axe-os/api/system/asic_settings.h"
 #include "display.h"
 #include "http_server.h"
@@ -47,6 +52,9 @@
 #include "http_auth.h"
 #include "ota_api.h"
 #include "system_api_json.h"
+#include "system_api_extra.h"
+#include "asic_stats.h"
+#include "net_ping.h"
 #include "log_buffer.h"
 #include "utils.h"
 
@@ -74,6 +82,16 @@ static esp_err_t GET_system_logs(httpd_req_t *req)
     httpd_resp_set_hdr(req, "Content-Disposition", "attachment; filename=\"bitaxe-logs.txt\"");
 
     uint64_t abs_pos = 0; /* Request reading from the absolute beginning */
+
+    /* ?tail=N sends only about the last N bytes. The whole buffer takes seconds,
+     * and no other request is answered in that time. */
+    char query[32], value[12];
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK &&
+        httpd_query_key_value(query, "tail", value, sizeof(value)) == ESP_OK) {
+        uint64_t tail = strtoul(value, NULL, 10);
+        uint64_t written = log_buffer_get_total_written();
+        if (tail > 0 && written > tail) abs_pos = written - tail;
+    }
     char chunk[4096];
     size_t read_bytes;
     esp_err_t res = ESP_OK;
@@ -155,6 +173,7 @@ static esp_err_t GET_wifi_scan(httpd_req_t *req)
 
 #define FILE_PATH_MAX (ESP_VFS_PATH_MAX + 128)
 #define MESSAGE_QUEUE_SIZE (128)
+#define MAX_JSON_DEPTH 8
 #define MAX_REST_PAYLOAD_SIZE (16384) /* 16 KB max REST JSON payload */
 
 #define CHECK_FILE_EXTENSION(filename, ext) (strcasecmp(&filename[strlen(filename) - strlen(ext)], ext) == 0)
@@ -673,12 +692,14 @@ static esp_err_t serve_embedded_file(httpd_req_t * req)
 /* Common GET handler for static Web UI files (dispatches to SPIFFS or embedded) */
 static esp_err_t web_ui_get_handler(httpd_req_t * req)
 {
-    if (http_auth_validate(req) != ESP_OK) {
-        return req->content_len > 0 ? ESP_FAIL : ESP_OK;
-    }
-
     GlobalState *GLOBAL_STATE = (GlobalState *)httpd_get_global_user_ctx(req->handle);
     bool use_custom = nvs_config_get_bool(NVS_CONFIG_USE_CUSTOM_WWW) && GLOBAL_STATE->filesystem_is_available;
+
+    /* The built-in page is the same for everyone and holds no data. It asks for the
+     * password itself; everything it shows comes from the API, which checks it. */
+    if (use_custom && http_auth_validate(req) != ESP_OK) {
+        return req->content_len > 0 ? ESP_FAIL : ESP_OK;
+    }
     return use_custom ? serve_spiffs_file(req) : serve_embedded_file(req);
 }
 
@@ -898,7 +919,7 @@ bool check_settings_and_update(const cJSON * const root, char **redirect_url, Gl
                 } else {
                     const size_t str_value_len = strlen(item->valuestring);
                     if ((str_value_len < setting->min) || (str_value_len > setting->max)) {
-                        if (key == NVS_CONFIG_AXEOS_PASSWORD || key == NVS_CONFIG_WIFI_PASS) {
+                        if (key == NVS_CONFIG_AXEOS_PASSWORD || key == NVS_CONFIG_WIFI_PASS || key == NVS_CONFIG_AP_PASS) {
                             ESP_LOGW(TAG, "Value for '%s' is out of length (%d-%d)", setting->rest_name, setting->min, setting->max);
                         } else {
                             ESP_LOGW(TAG, "Value '%s' for '%s' is out of length (%d-%d)", item->valuestring, setting->rest_name, setting->min, setting->max);
@@ -1052,7 +1073,13 @@ bool check_settings_and_update(const cJSON * const root, char **redirect_url, Gl
                         enable != nvs_config_get_bool(NVS_CONFIG_AUTH_READ_REQUIRED)) {
                         auth_settings_changed = true;
                     }
+                    bool keepalive_changed = key == NVS_CONFIG_STRATUM_KEEPALIVE && enable != nvs_config_get_bool(key);
                     nvs_config_set_bool(key, enable);
+                    if (keepalive_changed) {
+                        // The option belongs to a connection, so make a new one
+                        stratum_socket_set_keepalive(enable);
+                        stratum_abort_connection();
+                    }
                     break;
                 }
                 case TYPE_FLOAT:
@@ -1126,33 +1153,66 @@ bool check_settings_and_update(const cJSON * const root, char **redirect_url, Gl
     return result;
 }
 
-static esp_err_t PATCH_update_settings(httpd_req_t * req)
+/* cJSON calls itself for every nested level, so a small request with hundreds of
+ * brackets would overflow this task's stack. Real requests need two levels. */
+bool HTTP_json_depth_ok(const char *json)
 {
-    GlobalState *GLOBAL_STATE = (GlobalState *)httpd_get_global_user_ctx(req->handle);
+    int depth = 0;
+    bool in_string = false;
+    for (const char *p = json; *p; p++) {
+        if (in_string) {
+            if (*p == '\\' && p[1] != '\0') p++;
+            else if (*p == '"') in_string = false;
+        } else if (*p == '"') {
+            in_string = true;
+        } else if (*p == '{' || *p == '[') {
+            if (++depth > MAX_JSON_DEPTH) return false;
+        } else if (*p == '}' || *p == ']') {
+            depth--;
+        }
+    }
+    return true;
+}
 
+/* Reads the whole request body, however many pieces it arrives in.
+ * Returns a string to free, or NULL after an error answer was sent. */
+char *HTTP_receive_body(httpd_req_t *req)
+{
     int total_len = req->content_len;
     if (total_len <= 0 || total_len > MAX_REST_PAYLOAD_SIZE) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Content length invalid or too large");
-        return ESP_OK;
+        return NULL;
     }
-
-    char * buf = (char *)malloc(total_len + 1);
+    char *buf = malloc(total_len + 1);
     if (!buf) {
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Out of memory");
-        return ESP_FAIL;
+        return NULL;
     }
-
     int cur_len = 0;
     while (cur_len < total_len) {
         int received = httpd_req_recv(req, buf + cur_len, total_len - cur_len);
         if (received <= 0) {
             free(buf);
-            httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to receive update payload");
-            return ESP_FAIL;
+            httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to receive request data");
+            return NULL;
         }
         cur_len += received;
     }
     buf[total_len] = '\0';
+    if (!HTTP_json_depth_ok(buf)) {
+        free(buf);
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "JSON is nested too deeply");
+        return NULL;
+    }
+    return buf;
+}
+
+static esp_err_t PATCH_update_settings(httpd_req_t * req)
+{
+    GlobalState *GLOBAL_STATE = (GlobalState *)httpd_get_global_user_ctx(req->handle);
+
+    char *buf = HTTP_receive_body(req);
+    if (!buf) return ESP_FAIL;
 
     cJSON * root = cJSON_Parse(buf);
     free(buf);
@@ -1314,22 +1374,8 @@ static esp_err_t PUT_system_pool(httpd_req_t *req)
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid pool index");
     }
 
-    int total_len = req->content_len;
-    if (total_len <= 0 || total_len > MAX_REST_PAYLOAD_SIZE) {
-        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid request length");
-    }
-
-    char *buf = (char *)malloc(total_len + 1);
-    if (!buf) {
-        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Out of memory");
-    }
-
-    int received = httpd_req_recv(req, buf, total_len);
-    if (received <= 0) {
-        free(buf);
-        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to receive request data");
-    }
-    buf[received] = '\0';
+    char *buf = HTTP_receive_body(req);
+    if (!buf) return ESP_FAIL;
 
     cJSON *root = cJSON_Parse(buf);
     free(buf);
@@ -1373,9 +1419,12 @@ static esp_err_t DELETE_system_pool(httpd_req_t *req)
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid pool index");
     }
 
-    // Check if the index is selected as primary or fallback
-    if (idx == 0 || idx == 1) {
-        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Cannot delete a pool that is currently selected as primary or fallback");
+    if (idx == GLOBAL_STATE->SYSTEM_MODULE.primary_pool_index) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "The main pool cannot be removed");
+    }
+    if (idx == GLOBAL_STATE->SYSTEM_MODULE.secondary_pool_index &&
+        (GLOBAL_STATE->SYSTEM_MODULE.is_using_fallback || GLOBAL_STATE->SYSTEM_MODULE.use_fallback_stratum)) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "The backup pool is in use. Go back to the main pool first");
     }
 
     // Clear the slot in NVS
@@ -1483,6 +1532,62 @@ static esp_err_t GET_system_info(httpd_req_t *req)
     return res;
 }
 
+static esp_err_t GET_system_asic_cores(httpd_req_t *req)
+{
+    const yyjson_alc *alc = yyjson_psram_alc();
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(alc);
+    if (!doc) return httpd_resp_send_500(req);
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    system_api_add_cores(doc, root);
+
+    size_t len = 0;
+    char *json = yyjson_mut_write_opts(doc, YYJSON_WRITE_NOFLAG, alc, &len, NULL);
+    esp_err_t res;
+    if (json) {
+        httpd_resp_set_type(req, "application/json");
+        res = httpd_resp_send(req, json, len);
+        yyjson_alc_free(alc, json);
+    } else {
+        res = httpd_resp_send_500(req);
+    }
+    yyjson_mut_doc_free(doc);
+    return res;
+}
+
+static esp_err_t POST_stats_reset(httpd_req_t *req)
+{
+    asic_stats_reset();
+    net_ping_reset();
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, "{\"message\":\"Statistics cleared\"}");
+}
+
+// Alternates the two dynamic version-rolling modes every 10 minutes, so both see
+// the same temperature and pool conditions. Not saved: it ends with a restart.
+static esp_err_t set_vr_compare(httpd_req_t *req, bool enable)
+{
+    GlobalState *GLOBAL_STATE = (GlobalState *)httpd_get_global_user_ctx(req->handle);
+    if (enable && autotune_is_enabled()) {
+        HTTP_send_json_error(req, "409 Conflict", "Stop the auto tuner first. Both change the chip's settings.");
+        return ESP_OK;
+    }
+    if (enable && !GLOBAL_STATE->VR.compare) asic_stats_reset();
+    GLOBAL_STATE->VR.compare = enable;
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, enable ? "{\"message\":\"Comparison started\"}" : "{\"message\":\"Comparison stopped\"}");
+}
+
+static esp_err_t POST_vr_compare_start(httpd_req_t *req)
+{
+    return set_vr_compare(req, true);
+}
+
+static esp_err_t POST_vr_compare_stop(httpd_req_t *req)
+{
+    return set_vr_compare(req, false);
+}
+
 static esp_err_t POST_system_boot(httpd_req_t *req)
 {
     if (!ota_security_is_update_allowed()) {
@@ -1491,22 +1596,8 @@ static esp_err_t POST_system_boot(httpd_req_t *req)
         return ESP_FAIL;
     }
 
-    int total_len = req->content_len;
-    if (total_len <= 0 || total_len > MAX_REST_PAYLOAD_SIZE) {
-        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Content length invalid or too large");
-    }
-
-    char *buf = malloc(total_len + 1);
-    if (!buf) {
-        return httpd_resp_send_500(req);
-    }
-
-    int ret = httpd_req_recv(req, buf, total_len);
-    if (ret <= 0) {
-        free(buf);
-        return httpd_resp_send_500(req);
-    }
-    buf[ret] = '\0';
+    char *buf = HTTP_receive_body(req);
+    if (!buf) return ESP_FAIL;
 
     cJSON *root = cJSON_Parse(buf);
     free(buf);
@@ -1771,6 +1862,7 @@ esp_err_t start_rest_server(GlobalState * GLOBAL_STATE)
 
         // System queries & telemetry
         { .uri = "/api/system/asic",               .method = HTTP_GET,     .handler = GET_system_asic },
+        { .uri = "/api/system/asic/cores",         .method = HTTP_GET,     .handler = GET_system_asic_cores },
         { .uri = "/api/system/firmware/checksum",  .method = HTTP_GET,     .handler = GET_system_firmware_checksum },
         { .uri = "/api/system/info",               .method = HTTP_GET,     .handler = GET_system_info },
         { .uri = "/api/system/logs",               .method = HTTP_GET,     .handler = GET_system_logs },
@@ -1793,7 +1885,21 @@ esp_err_t start_rest_server(GlobalState * GLOBAL_STATE)
         { .uri = "/api/system/restart",            .method = HTTP_POST,    .handler = POST_restart },
         { .uri = "/api/system/resume",             .method = HTTP_POST,    .handler = POST_mining_resume },
 
+        { .uri = "/api/system/stats/reset",        .method = HTTP_POST,    .handler = POST_stats_reset },
+        { .uri = "/api/system/vr/compare/start",   .method = HTTP_POST,    .handler = POST_vr_compare_start },
+        { .uri = "/api/system/vr/compare/stop",    .method = HTTP_POST,    .handler = POST_vr_compare_stop },
+
         // Theme configuration
+        { .uri = "/api/update",                    .method = HTTP_GET,     .handler = GET_update },
+        { .uri = "/api/update/check",              .method = HTTP_POST,    .handler = POST_update_check },
+        { .uri = "/api/update/install",            .method = HTTP_POST,    .handler = POST_update_install },
+        { .uri = "/api/autotune",                  .method = HTTP_GET,     .handler = GET_autotune },
+        { .uri = "/api/autotune",                  .method = HTTP_PATCH,   .handler = PATCH_autotune },
+        { .uri = "/api/autotune/start",            .method = HTTP_POST,    .handler = POST_autotune_start },
+        { .uri = "/api/autotune/stop",             .method = HTTP_POST,    .handler = POST_autotune_stop },
+        { .uri = "/api/autotune/use",              .method = HTTP_POST,    .handler = POST_autotune_use },
+        { .uri = "/api/autotune/restore",          .method = HTTP_POST,    .handler = POST_autotune_restore },
+        { .uri = "/api/autotune/clear",            .method = HTTP_POST,    .handler = POST_autotune_clear },
         { .uri = "/api/theme",                     .method = HTTP_GET,     .handler = theme_get_handler },
         { .uri = "/api/theme",                     .method = HTTP_POST,    .handler = theme_post_handler },
 
@@ -1812,6 +1918,7 @@ esp_err_t start_rest_server(GlobalState * GLOBAL_STATE)
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.task_priority = 4;
+    config.core_id = 0; // away from the mining tasks on core 1
     config.global_user_ctx = GLOBAL_STATE;
     config.uri_match_fn = httpd_uri_match_wildcard;
     config.stack_size = 8192;

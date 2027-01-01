@@ -304,7 +304,7 @@ static lv_obj_t * create_scr_asic_status() {
     return scr;
 }
 
-static lv_obj_t * create_screen_with_qr(const char * ap_ssid, int expected_lines, lv_obj_t ** out_text_cont) {
+static lv_obj_t * create_screen_with_qr(const char * ap_ssid, const char * ap_password, int expected_lines, lv_obj_t ** out_text_cont) {
     lv_obj_t * scr = lv_obj_create(NULL);
     apply_screen_padding(scr);
     lv_obj_set_flex_flow(scr, LV_FLEX_FLOW_ROW);
@@ -327,8 +327,12 @@ static lv_obj_t * create_screen_with_qr(const char * ap_ssid, int expected_lines
     lv_qrcode_set_dark_color(qr, lv_color_black());
     lv_qrcode_set_light_color(qr, lv_color_white());
 
-    char data[64];
-    snprintf(data, sizeof(data), "WIFI:S:%s;;", ap_ssid);
+    char data[128];
+    if (ap_password && ap_password[0] != '\0') {
+        snprintf(data, sizeof(data), "WIFI:T:WPA;S:%s;P:%s;;", ap_ssid, ap_password);
+    } else {
+        snprintf(data, sizeof(data), "WIFI:S:%s;;", ap_ssid);
+    }
     lv_qrcode_update(qr, data, strlen(data));
 
     *out_text_cont = text_cont;
@@ -337,7 +341,7 @@ static lv_obj_t * create_screen_with_qr(const char * ap_ssid, int expected_lines
 
 static lv_obj_t * create_scr_welcome(const char * ap_ssid) {
     lv_obj_t * text_cont;
-    lv_obj_t * scr = create_screen_with_qr(ap_ssid, 3, &text_cont);
+    lv_obj_t * scr = create_screen_with_qr(ap_ssid, NULL, 3, &text_cont);
 
     lv_obj_t *label1 = lv_label_create(text_cont);
     lv_obj_set_width(label1, lv_pct(100));
@@ -371,9 +375,9 @@ static lv_obj_t * create_scr_firmware() {
     return scr;
 }
 
-static lv_obj_t * create_scr_connection(const char * ssid, const char * ap_ssid) {
+static lv_obj_t * create_scr_connection(const char * ssid, const char * ap_ssid, const char * ap_password) {
     lv_obj_t * text_cont;
-    lv_obj_t * scr = create_screen_with_qr(ap_ssid, 4, &text_cont);
+    lv_obj_t * scr = create_screen_with_qr(ap_ssid, ap_password, 4, &text_cont);
 
     lv_obj_t *label1 = lv_label_create(text_cont);
     lv_obj_set_width(label1, lv_pct(100));
@@ -388,7 +392,13 @@ static lv_obj_t * create_scr_connection(const char * ssid, const char * ap_ssid)
     lv_label_set_text(label3, "Setup Wi-Fi:");
 
     lv_obj_t *label4 = lv_label_create(text_cont);
-    lv_label_set_text(label4, ap_ssid);
+    lv_obj_set_width(label4, lv_pct(100));
+    lv_label_set_long_mode(label4, LV_LABEL_LONG_SCROLL_CIRCULAR);
+    if (ap_password && ap_password[0] != '\0') {
+        lv_label_set_text_fmt(label4, "%s  password %s", ap_ssid, ap_password);
+    } else {
+        lv_label_set_text(label4, ap_ssid);
+    }
 
     return scr;
 }
@@ -978,7 +988,7 @@ esp_err_t screen_start(GlobalState * global_state)
             screens[SCR_ASIC_STATUS] = create_scr_asic_status();
             screens[SCR_WELCOME] = create_scr_welcome(SYSTEM_MODULE->ap_ssid);
             screens[SCR_FIRMWARE] = create_scr_firmware();
-            screens[SCR_CONNECTION] = create_scr_connection(SYSTEM_MODULE->ssid, SYSTEM_MODULE->ap_ssid);
+            screens[SCR_CONNECTION] = create_scr_connection(SYSTEM_MODULE->ssid, SYSTEM_MODULE->ap_ssid, SYSTEM_MODULE->ap_password);
             screens[SCR_BITAXE_LOGO] = create_scr_bitaxe_logo(GLOBAL_STATE->DEVICE_CONFIG.family.name, GLOBAL_STATE->DEVICE_CONFIG.board_version);
             screens[SCR_OSMU_LOGO] = create_scr_osmu_logo();
             screens[SCR_URLS] = create_scr_urls();

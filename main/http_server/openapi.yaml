@@ -215,6 +215,9 @@ components:
           type: string
           nullable: true
           description: Firmware version on this partition
+        base:
+          type: string
+          description: ESP-Miner version this firmware is based on. Missing for the original firmware.
         compileDate:
           type: string
           nullable: true
@@ -711,6 +714,12 @@ components:
         useFallbackStratum:
           type: integer
           description: Whether fallback stratum is selected as primary preference (0=no, 1=yes)
+        baseVersion:
+          type: string
+          description: ESP-Miner version this firmware is based on
+        stratumKeepAlive:
+          type: integer
+          description: Whether TCP keep alive is used for the pool connection (0 or 1)
         version:
           type: string
           description: Firmware version
@@ -945,6 +954,9 @@ components:
     Settings:
       type: object
       properties:
+        stratumKeepAlive:
+          type: boolean
+          description: Use TCP keep alive for the pool connection. A change reconnects to the pool.
         useFallbackStratum:
           type: number
           description: Forces the use the fallback stratum pool
@@ -1660,3 +1672,145 @@ paths:
           description: Unauthorized - Client not in allowed network range
         '500':
           description: Failed to read the request
+
+  /api/autotune:
+    get:
+      summary: Auto tuner state, limits and saved benchmarks
+      description: >
+        Each entry of `points` is an array: clock (MHz), voltage (mV), hashrate (GH/s), hardware errors (%),
+        power (W), chip temperature, regulator temperature, lowest input voltage (mV), fan (%), seconds measured,
+        accepted shares, rejected shares without stale ones, outcome, level (2 = long test), verdict
+        (0 unknown, 1 stable, 2 unstable, 3 over a limit), reason for the verdict.
+      responses:
+        '200':
+          description: Current state
+        '401':
+          description: Unauthorized
+    patch:
+      summary: Change the limits of the auto tuner
+      description: >
+        Any of power, chipTemp, vrTemp, errors, minMhz, maxMhz, stepMhz, minMv, maxMv, stepMv, testSeconds,
+        longMinutes, mode (0 smart search, 1 complete map). The allowed range is in `lowest` and `highest`.
+      responses:
+        '200':
+          description: Saved
+        '400':
+          description: A value is out of range. The message says which.
+        '401':
+          description: Unauthorized
+
+  /api/autotune/start:
+    post:
+      summary: Start or continue tuning
+      responses:
+        '200':
+          description: Done
+        '400':
+          description: Not possible. The message says why.
+        '401':
+          description: Unauthorized
+
+  /api/autotune/stop:
+    post:
+      summary: Stop and go back to the saved clock and voltage
+      responses:
+        '200':
+          description: Done
+        '400':
+          description: Not possible. The message says why.
+        '401':
+          description: Unauthorized
+
+  /api/autotune/use:
+    post:
+      summary: Stop and use one stable benchmark
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                mhz:
+                  type: integer
+                mv:
+                  type: integer
+      responses:
+        '200':
+          description: Done
+        '400':
+          description: Not possible. The message says why.
+        '401':
+          description: Unauthorized
+
+  /api/autotune/restore:
+    post:
+      summary: Go back to the settings from before the first run
+      responses:
+        '200':
+          description: Done
+        '400':
+          description: Not possible. The message says why.
+        '401':
+          description: Unauthorized
+
+  /api/autotune/clear:
+    post:
+      summary: Delete all benchmarks
+      responses:
+        '200':
+          description: Done
+        '400':
+          description: Not possible. The message says why.
+        '401':
+          description: Unauthorized
+
+  /api/update:
+    get:
+      summary: State of the firmware update
+      description: >
+        `job` is 0 (nothing running), 1 (checking), 2 (installing an update) or 3 (going back to the original firmware).
+        `onTrial` is true while a new version still has to prove itself. `clearsIn` is the number of seconds of
+        good mining until other installed versions are removed.
+      responses:
+        '200':
+          description: Current state
+        '401':
+          description: Unauthorized
+
+  /api/update/check:
+    post:
+      summary: Look for a new version of this firmware and of the original on GitHub
+      responses:
+        '200':
+          description: Started. Read /api/update for the result.
+        '401':
+          description: Unauthorized
+        '409':
+          description: An update is already running
+
+  /api/update/install:
+    post:
+      summary: Download and install firmware from GitHub
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - firmware
+              properties:
+                firmware:
+                  type: string
+                  enum: [custom, original]
+      responses:
+        '200':
+          description: Started. Read /api/update for the progress. The miner restarts when it is done.
+        '400':
+          description: Unknown firmware
+        '401':
+          description: Unauthorized
+        '403':
+          description: Locked. Press the BOOT button to unlock updates for 2 minutes.
+        '409':
+          description: An update is already running

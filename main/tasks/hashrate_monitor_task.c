@@ -9,8 +9,11 @@
 #include "asic.h"
 #include "bm_hashrate.h"
 #include "utils.h"
+#include "asic_stats.h"
+#include "esp_timer.h"
 
 #define EPSILON 0.0001f
+#define STALE_US 10000000LL // a counter not updated for this long means the chip has stopped
 
 #define HASHRATE_UNIT 0x100000uLL // Hashrate register unit (2^20 hashes)
 
@@ -39,6 +42,14 @@ static float sum_hashrates(measurement_t * measurement, int asic_count)
         total += measurement[asic_nr].hashrate;
     }
     return total;
+}
+
+// Without this, a chip that stops answering keeps showing its last hashrate.
+static void drop_stale(measurement_t * measurement, int count, int64_t now_us)
+{
+    for (int i = 0; i < count; i++) {
+        if (measurement[i].time_us != 0 && now_us - (int64_t) measurement[i].time_us > STALE_US) measurement[i].hashrate = 0.0f;
+    }
 }
 
 void hashrate_monitor_reset_measurements(void *pvParameters)
@@ -167,6 +178,7 @@ void hashrate_monitor_task(void *pvParameters)
     init_averages();
 
     bool was_asic_initialized = false;
+    int64_t last_sample_us = 0;
     TickType_t taskWakeTime = xTaskGetTickCount();
     while (1) {
         bool is_asic_initialized = GLOBAL_STATE->ASIC_initalized;
@@ -185,6 +197,10 @@ void hashrate_monitor_task(void *pvParameters)
             vTaskDelay(100 / portTICK_PERIOD_MS);
 
             pthread_mutex_lock(&HASHRATE_MONITOR_MODULE->lock);
+            int64_t read_us = esp_timer_get_time();
+            drop_stale(HASHRATE_MONITOR_MODULE->total_measurement, asic_count, read_us);
+            drop_stale(HASHRATE_MONITOR_MODULE->error_measurement, asic_count, read_us);
+            drop_stale(HASHRATE_MONITOR_MODULE->domain_measurements[0], asic_count * hash_domains, read_us);
             float current_hashrate = sum_hashrates(HASHRATE_MONITOR_MODULE->total_measurement, asic_count);
             float error_hashrate = sum_hashrates(HASHRATE_MONITOR_MODULE->error_measurement, asic_count);
             pthread_mutex_unlock(&HASHRATE_MONITOR_MODULE->lock);
@@ -193,8 +209,15 @@ void hashrate_monitor_task(void *pvParameters)
             SYSTEM_MODULE->error_percentage = current_hashrate > 0 ? error_hashrate / current_hashrate * 100.f : 0;
 
             if (current_hashrate > 0.0f) update_hashrate_averages(SYSTEM_MODULE);
+
+            int64_t now_us = esp_timer_get_time();
+            if (last_sample_us != 0) {
+                asic_stats_on_sample(GLOBAL_STATE, current_hashrate, error_hashrate, (now_us - last_sample_us) / 1e6f);
+            }
+            last_sample_us = now_us;
         } else {
             SYSTEM_MODULE->current_hashrate = 0;
+            last_sample_us = 0;
         }
 
         SYSTEM_noinit_update(SYSTEM_MODULE);

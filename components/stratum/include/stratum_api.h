@@ -56,6 +56,7 @@ typedef enum
 typedef struct StratumApiV1Message
 {
     char *extranonce_str;
+    char session_id[64];
     int extranonce_2_len;
 
     int message_id;
@@ -89,6 +90,8 @@ typedef struct sv1_conn {
     uint8_t extranonce2_len;
     char active_job_ids[SV1_MAX_ACTIVE_JOB_IDS][MAX_JOB_ID_LEN];
     int active_job_ids_count;
+    bool authorized;
+    bool got_work;
 } sv1_conn_t;
 
 
@@ -100,7 +103,7 @@ stratum_v1_rx_status_t STRATUM_V1_receive_message(esp_transport_handle_t transpo
                                                   miner_job_t *job,
                                                   int64_t *receive_time_us);
 
-int STRATUM_V1_subscribe(esp_transport_handle_t transport, int send_uid, const char * model);
+int STRATUM_V1_subscribe(esp_transport_handle_t transport, int send_uid, const char * model, const char * session_id);
 
 bool STRATUM_V1_parse(StratumApiV1Message *message, const char *stratum_json, miner_job_t *job);
 
