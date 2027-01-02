@@ -256,7 +256,7 @@ static void set_bounds(GlobalState *gs)
     at.bounds.low = (at_limits_t){.power_dw = offset + 30, .temp_c = 45, .vr_c = 60, .error_cpct = 2,
                                   .min_mhz = f0 / 2, .max_mhz = f0 / 2, .step_mhz = 10,
                                   .min_mv = vmin, .max_mv = vmin, .step_mv = 10, .test_s = 60, .long_min = 10};
-    at.bounds.high = (at_limits_t){.power_dw = watts * 10, .temp_c = 72, .vr_c = 100, .error_cpct = 10,
+    at.bounds.high = (at_limits_t){.power_dw = watts * 10, .temp_c = 72, .vr_c = 100, .error_cpct = 500,
                                    .min_mhz = f1, .max_mhz = f1 * 13 / 100 * 10, .step_mhz = 50,
                                    .min_mv = v1, .max_mv = v1 + 50, .step_mv = 25, .test_s = 600, .long_min = 240,
                                    .mode = AT_MODE_COUNT - 1};
@@ -901,8 +901,6 @@ void autotune_init(GlobalState *gs)
     at.gs = gs;
     set_bounds(gs);
     bool loaded = load_saved();
-    /* Results above 0.10 % errors are never kept. Older versions allowed more. */
-    if (loaded && at.cfg.limits.error_cpct > at.bounds.high.error_cpct) at.cfg.limits.error_cpct = at.bounds.high.error_cpct;
     if (!loaded || check_limits(&at.cfg.limits)) {
         uint16_t count = at.cfg.version == AT_STORE_VERSION ? at.cfg.count : 0;
         memset(&at.cfg, 0, sizeof(at.cfg));

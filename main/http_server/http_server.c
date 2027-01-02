@@ -29,6 +29,7 @@
 #include "yyjson.h"
 #include "yyjson_utils.h"
 #include "global_state.h"
+#include "node_mining.h"
 #include "nvs_config.h"
 #include "ota_security.h"
 #include "system.h"
@@ -794,6 +795,18 @@ static bool validate_pool_json(const cJSON *pool_item, int i) {
         }
     }
 
+    if (proto && stratum_protocol_from_string(proto->valuestring) == STRATUM_PROTOCOL_NODE) {
+        cJSON *login = cJSON_GetObjectItem(pool_item, "stratumPassword");
+        if (!node_payout_valid(user->valuestring)) {
+            ESP_LOGW(TAG, "Pool %d: the node pays to the user field, which is not a Bitcoin address", i);
+            return false;
+        }
+        if (login && cJSON_IsString(login) && strcmp(login->valuestring, "*****") != 0 && !strchr(login->valuestring, ':')) {
+            ESP_LOGW(TAG, "Pool %d: the node login has to be user:password", i);
+            return false;
+        }
+    }
+
     if (!validate_string_field(url, "stratumURL", 255, i)) return false;
     if (!validate_number_range(port, "stratumPort", 1, 65535, i)) return false;
     if (!validate_string_field(user, "stratumUser", 255, i)) return false;
@@ -1384,8 +1397,14 @@ static esp_err_t PUT_system_pool(httpd_req_t *req)
     }
 
     if (!validate_pool_json(root, idx)) {
+        const char *message = "Invalid pool configuration payload";
+        cJSON *proto = cJSON_GetObjectItem(root, "stratumProtocol"), *user = cJSON_GetObjectItem(root, "stratumUser");
+        if (cJSON_IsString(proto) && strcmp(proto->valuestring, STRATUM_NODE) == 0 && cJSON_IsString(user) &&
+            !node_payout_valid(user->valuestring)) {
+            message = "The payout address is not a valid Bitcoin address. Check it for a typing mistake.";
+        }
         cJSON_Delete(root);
-        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid pool configuration payload");
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, message);
     }
 
     bool reconnect_required = false;

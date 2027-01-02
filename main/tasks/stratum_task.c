@@ -340,7 +340,8 @@ void stratum_task(void *pvParameters)
             // carry on. The shares it finds are sent if the pool resumes the session.
             bool lost = session_had_work && !GLOBAL_STATE->SYSTEM_MODULE.mining_paused &&
                         !GLOBAL_STATE->SYSTEM_MODULE.hardware_fault &&
-                        pool->protocol == STRATUM_PROTOCOL_V1 && (err != ESP_OK || s_network_restored);
+                        (pool->protocol == STRATUM_PROTOCOL_V1 || pool->protocol == STRATUM_PROTOCOL_NODE) &&
+                        (err != ESP_OK || s_network_restored);
             if (lost) {
                 POOL_reset_session_keep_work(GLOBAL_STATE, pool_idx);
             } else {
@@ -405,7 +406,8 @@ int stratum_submit_share(GlobalState *GLOBAL_STATE, const asic_job_t *active_job
     uint16_t active_pool_idx = GLOBAL_STATE->SYSTEM_MODULE.is_using_fallback
         ? GLOBAL_STATE->SYSTEM_MODULE.secondary_pool_index
         : GLOBAL_STATE->SYSTEM_MODULE.primary_pool_index;
-    if (active_job->pool_id != (uint8_t)active_pool_idx) {
+    /* A block for your own node is worth sending even if the miner is on the other pool by now. */
+    if (active_job->pool_id != (uint8_t)active_pool_idx && active_job->source_type != JOB_TYPE_NODE) {
         ESP_LOGW(TAG, "Dropping share for stale pool %u (active pool is %u)",
                  active_job->pool_id, active_pool_idx);
         return -1;

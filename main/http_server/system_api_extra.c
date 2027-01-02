@@ -13,6 +13,7 @@
 #include "log_buffer.h"
 #include "net_ping.h"
 #include "stratum_v1_client.h"
+#include "node_client.h"
 #include "yyjson_utils.h"
 
 /* Everything the interface shows beyond the standard AxeOS fields. */
@@ -126,6 +127,32 @@ static void add_asic_stats(yyjson_mut_doc *doc, yyjson_mut_val *root, const asic
     yyjson_mut_obj_add_uint(doc, obj, "coresSeen", active);
 }
 
+/* Only while the pool in use is your own node. */
+static void add_node(yyjson_mut_doc *doc, yyjson_mut_val *root, const GlobalState *g)
+{
+    const SystemModule *m = &g->SYSTEM_MODULE;
+    uint16_t idx = m->is_using_fallback ? m->secondary_pool_index : m->primary_pool_index;
+    node_status_t s;
+    if (idx >= MAX_POOLS || m->pools[idx].protocol != STRATUM_PROTOCOL_NODE || !node_client_get_status(idx, &s)) return;
+    yyjson_mut_val *obj = yyjson_mut_obj_add_obj(doc, root, "node");
+    yyjson_mut_obj_add_bool(doc, obj, "running", s.running);
+    yyjson_mut_obj_add_bool(doc, obj, "longPoll", s.long_poll);
+    yyjson_mut_obj_add_bool(doc, obj, "emptyJob", s.empty_job);
+    yyjson_mut_obj_add_uint(doc, obj, "height", s.height);
+    yyjson_mut_obj_add_uint(doc, obj, "transactions", s.transactions);
+    yyjson_mut_obj_add_uint(doc, obj, "sizeKb", s.size_kb);
+    yyjson_mut_obj_add_uint(doc, obj, "fees", s.fees);
+    yyjson_mut_obj_add_uint(doc, obj, "reward", s.reward);
+    yyjson_mut_obj_add_uint(doc, obj, "readMs", s.read_ms);
+    yyjson_mut_obj_add_uint(doc, obj, "age", s.template_ms ? (uint64_t)(node_now_ms() - s.template_ms) / 1000 : 0);
+    yyjson_mut_obj_add_uint(doc, obj, "blocksFound", s.blocks_found);
+    yyjson_mut_obj_add_uint(doc, obj, "blocksAccepted", s.blocks_accepted);
+    yyjson_mut_obj_add_uint(doc, obj, "blocksWaiting", s.blocks_waiting);
+    yyjson_mut_obj_add_strcpy(doc, obj, "lastBlock", s.last_block);
+    yyjson_mut_obj_add_strcpy(doc, obj, "lastResult", s.last_result);
+    yyjson_mut_obj_add_strcpy(doc, obj, "error", s.error);
+}
+
 void system_api_add_extra(yyjson_mut_doc *doc, yyjson_mut_val *root, GlobalState *g)
 {
     if (!doc || !root || !g) return;
@@ -133,6 +160,7 @@ void system_api_add_extra(yyjson_mut_doc *doc, yyjson_mut_val *root, GlobalState
     asic_stats_t *stats = heap_caps_malloc(sizeof(asic_stats_t), MALLOC_CAP_SPIRAM);
     if (!stats) return;
     asic_stats_get(stats);
+    add_node(doc, root, g);
 
     const AsicConfig *asic = &g->DEVICE_CONFIG.family.asic;
     yyjson_mut_obj_add_uint(doc, root, "asicCount", g->DEVICE_CONFIG.family.asic_count);

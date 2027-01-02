@@ -21,6 +21,7 @@ typedef struct stratum_driver {
 
 extern const stratum_driver_t g_stratum_v1_driver;
 extern const stratum_driver_t g_stratum_v2_driver;
+extern const stratum_driver_t g_node_driver;
 
 static inline const stratum_driver_t *stratum_get_driver(stratum_protocol_t protocol)
 {
@@ -29,6 +30,9 @@ static inline const stratum_driver_t *stratum_get_driver(stratum_protocol_t prot
     }
     if (protocol == STRATUM_PROTOCOL_V2) {
         return &g_stratum_v2_driver;
+    }
+    if (protocol == STRATUM_PROTOCOL_NODE) {
+        return &g_node_driver;
     }
     return NULL;
 }
@@ -40,6 +44,9 @@ static inline const stratum_driver_t *stratum_get_driver_for_job(const asic_job_
     }
     if (job->source_type == JOB_TYPE_SV2_STANDARD || job->source_type == JOB_TYPE_SV2_EXTENDED) {
         return &g_stratum_v2_driver;
+    }
+    if (job->source_type == JOB_TYPE_NODE) {
+        return &g_node_driver;
     }
     return &g_stratum_v1_driver;
 }

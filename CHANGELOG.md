@@ -6,9 +6,14 @@ First release. Based on ESP-Miner 2.16.0-rc0.
 
 **Tuning**
 - Auto tuner: finds the highest clock at the lowest stable voltage within your limits for power, heat and errors
-- Tests with more than 0.1% hardware errors are not kept
+- Tests above your error limit are not kept. The limit goes from 0.02% to 5%, and starts at 0.1%
 - Results survive restarts and updates, and can be downloaded as CSV
 - The VR frequency follows the clock. Three modes, and a comparison between them
+
+**Your own node**
+- Solo mining directly on Bitcoin Core, without a pool
+- Uses your backup pool while the node is away
+- Keeps a found block until the node has it
 
 **Interface**
 - New web interface with nine pages, built into the firmware

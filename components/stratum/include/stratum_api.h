@@ -38,10 +38,12 @@ typedef enum {
     STRATUM_PROTOCOL_UNKNOWN = 0,
     STRATUM_PROTOCOL_V1 = 1,
     STRATUM_PROTOCOL_V2 = 2,
+    STRATUM_PROTOCOL_NODE = 3,  // no Stratum at all: your own Bitcoin Core node
 } stratum_protocol_t;
 
 #define STRATUM_V1 "SV1"
 #define STRATUM_V2 "SV2"
+#define STRATUM_NODE "NODE"
 
 stratum_protocol_t stratum_protocol_from_string(const char *s);
 const char *stratum_protocol_to_string(stratum_protocol_t p);

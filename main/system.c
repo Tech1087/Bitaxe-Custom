@@ -741,6 +741,10 @@ static bool pool_config_needs_reconnect(const PoolConfig *old_cfg, const PoolCon
             }
             return false;
 
+        case STRATUM_PROTOCOL_NODE:
+            return !pool_str_equal(old_cfg->user, new_cfg->user) ||
+                   !pool_str_equal(old_cfg->pass, new_cfg->pass);
+
         default:
             return true;
     }

@@ -218,6 +218,7 @@ const FACTS = {
   since: ['Counting since', s => ago(s.asicStats.seconds)]
 };
 const facts = list => '<dl>' + list.map(k => `<dt>${FACTS[k][0]}</dt><dd data-fact="${k}">–</dd>`).join('') + '</dl>';
+const btc = v => (v / 1e8).toFixed(8).replace(/0{1,5}$/, '') + ' BTC';
 /* Plain bound text: data-f="name" */
 const TEXT = {
   hash: s => hash(steady(s))[0], hashu: s => hash(steady(s))[1],
@@ -230,6 +231,10 @@ const TEXT = {
   odds: s => { const o = odds(s); return o ? `1 in ${fx(o.day)} per day` : '–'; }, years: s => { const o = odds(s); return o ? (o.years >= 10 ? fx(o.years) : fx(o.years, 1)) + ' years' : '–'; },
   payout: s => ({verified: 'Your address is in the block', not_found: 'Your address is not in the block', not_applicable: 'Not used by this pool type'}[s.coinbasePayoutStatus] || 'Not checked'),
   pool: s => { const f = s.isUsingFallbackStratum; return `${f ? s.fallbackStratumURL : s.stratumURL}:${f ? s.fallbackStratumPort : s.stratumPort}`; },
+  nstate: s => { const n = s.node; return n.blocksWaiting ? 'Sending your block' : n.running ? (n.emptyJob ? 'Mining, reading the new block' : 'Mining') : n.error || 'Connecting'; },
+  npoll: s => s.node.longPoll ? 'Reported at once' : 'Checked every 2 s', ntx: s => s.node.emptyJob ? 'none yet' : `${fx(s.node.transactions)}, ${fx(s.node.sizeKb / 1024, 2)} MB`,
+  nfees: s => btc(s.node.fees), nreward: s => btc(s.node.reward), nread: s => s.node.readMs ? `${ago(s.node.age)}, in ${fx(s.node.readMs / 1000, 1)} s` : '–',
+  nfound: s => s.node.blocksFound ? `${fx(s.node.blocksFound)}, accepted ${fx(s.node.blocksAccepted)}` : 'none yet', nlast: s => s.node.lastBlock ? s.node.lastResult : '–',
   user: s => s.isUsingFallbackStratum ? s.fallbackStratumUser : s.stratumUser, conn: s => s.poolConnectionInfo || '–',
   rssi: s => `${s.wifiRSSI} dBm`, bssid: s => s.wifi?.bssid || '–', chan: s => s.wifi?.channel || '–', phy: s => s.wifi?.phy || '–',
   ip: s => s.ipv4 || '–', ip6: s => s.ipv6 || 'none', mac: s => s.macAddr, ssidn: s => s.ssid || '–', full: s => s.fullHostname || s.hostname,
@@ -254,6 +259,7 @@ function setPings(s, root) {
   const p = s.ping || {};
   for (const [k] of PINGS) {
     const e = $('#pg-' + k, root), o = p[k]; if (!e || !o) continue;
+    if (k === 'stratum') e.hidden = !!S?.node; else if (k === 'server') $('span', e).textContent = S?.node ? 'Ping to your node' : 'Ping to pool server';
     const some = k === 'stratum' ? o.count : o.answered;
     $('b', e).innerHTML = some ? ms(o.last) + '<em>ms</em>' : '–';
     ticks($('svg', e), H[k], k === 'stratum' ? '#7ddcc7' : '#f59b2b');
@@ -282,7 +288,8 @@ P.dashboard = {
   <div class="r c3"><h2>Latency</h2>${pingBlock()}</div>
   <div class="r c12"><h2><span>ASIC <span data-fact="chip"></span></span></h2><div class="asic"><div>${domBlock()}</div><div>${coreBlock()}</div>
     <div class="fx two">${facts(['clock', 'volt', 'amp', 'corew', 'power', 'vin', 'eff', 'temp', 'vrt', 'err', 'corecount'])}${facts(['vr', 'vrms', 'job', 'diff', 'res', 'bad', 'dup', 'seen', 'last', 'work', 'proc'])}</div></div></div>
-  <div class="r c4"><h2>Shares <small>since start</small></h2><div class="donut"><svg viewBox="0 0 120 120" role="img" aria-label="Accepted and rejected shares"><g id="dn"></g><text x="60" y="65"></text><text x="60" y="79">shares</text></svg><div class="leg" id="dl"></div></div></div>
+  <div class="r c4" data-show="node" hidden><h2>Your node <small>solo, without a pool</small></h2>${nodeLines()}</div>
+  <div class="r c4" data-show="pool"><h2>Shares <small>since start</small></h2><div class="donut"><svg viewBox="0 0 120 120" role="img" aria-label="Accepted and rejected shares"><g id="dn"></g><text x="60" y="65"></text><text x="60" y="79">shares</text></svg><div class="leg" id="dl"></div></div></div>
   <div class="r c5"><h2>Block hunt</h2>${lines([['Best share ever', 'best'], ['Best since start', 'bests'], ['A block needs a share', 'bestpc'], ['Network difficulty', 'netd'], ['Block being mined', 'height'], ['Chance of a block', 'odds'], ['Average time to a block', 'years'], ['Payout', 'payout']])}</div>
   <div class="r c3"><h2>Connection</h2>${lines([['Pool', 'pool'], ['Share difficulty', 'pooldiff'], ['Connection', 'conn'], ['Wi-Fi', 'rssi'], ['Wi-Fi drops', 'drops'], ['Address', 'ip'], ['Running for', 'up']])}
     <div class="btns"><button data-do="pause"></button></div></div></div>`,
@@ -292,10 +299,11 @@ P.dashboard = {
     setRing('v', s.vrTemp, 120, 0, 'limit 105 °C', s.vrTemp >= 105 ? 'bad' : '', 105);
     setRing('p', s.power, s.maxPower || 40, 1, `${fx(eff(s), 1)} J/TH`, '');
     setRing('f', s.fanspeed, 100, 0, `${fx(s.fanrpm)} rpm`, 'teal');
-    setPings(s, el); setDoms(s, el); coreGrid($('[data-cores]', el)); donut(s);
+    setPings(s, el); setDoms(s, el); coreGrid($('[data-cores]', el)); donut(s); nodeView(s, el);
     const b = $('[data-do=pause]', el); b.textContent = s.miningPaused ? 'Resume mining' : 'Pause mining';
   }
 };
+const nodeView = (s, el) => { for (const e of $$('[data-show]', el)) e.hidden = (e.dataset.show === 'node') !== !!s.node; };
 function donut(s) {
   const t = s.asicStats || {}, a = t.sharesAccepted || 0, r = t.sharesRejected || 0, k = Math.min(a, t.sharesReplayed || 0), n = a + r; // the plain counters restart with every connection
   const seg = [[a - k, '#7ddcc7'], [k, '#2d6a60'], [r, '#f59b2b']]; let at = 0;
@@ -375,7 +383,7 @@ let tuneAll = false, tuneBusy = false;
 const tuneHtml = () => `<div class="r c12"><h2><span>Auto tuner</span><small id="tst"></small></h2><div class="tune">
   <form id="ftune">
     ${row('power', 'Most power', rng('power', 8, 40, ' W'), '<span id="tpw"></span>')}${row('chipTemp', 'Hottest chip', rng('chipTemp', 45, 72, ' °C'))}${row('vrTemp', 'Hottest regulator', rng('vrTemp', 60, 100, ' °C'))}
-    ${row('errors', 'Most hardware errors', rng('errors', 0.02, 0.1, '%'), 'Tests above this are not kept. 0.1% is the most, lower is stricter.')}
+    ${row('errors', 'Most hardware errors', '<div class="ck">' + inp('errors', 'number', 'style="width:6rem"') + '%</div>', 'Tests above this are not kept. 0.02 to 5, and 0.1 is a good start. A higher limit can reach a faster clock, but every error is lost work.')}
     <details><summary>Search range and test time</summary>
       ${row('minMhz', 'Clock from', '<div class="ck">' + inp('minMhz', 'number') + 'to' + inp('maxMhz', 'number', 'aria-label="Highest clock"') + 'MHz</div>')}
       ${row('minMv', 'Voltage from', '<div class="ck">' + inp('minMv', 'number') + 'to' + inp('maxMv', 'number', 'aria-label="Highest voltage"') + 'mV</div>')}
@@ -414,7 +422,7 @@ function tuneSay() {
     case 5: return `Too hot or too much power for the best setting, so it runs <b>${mw(T.eased.mhz, T.eased.mv)}</b> for now. ${T.easedSeconds ? `It tries the best setting again in ${dur(T.easedSeconds)} if it is cooler.` : 'It goes back once it is cooler.'}`;
   }
   return [T.pts.length ? 'Off.' : 'Off. Set your limits and start it. It looks for the highest clock at the lowest stable voltage, then keeps the miner there.', `Stopped. Running ${now}.`, `Off, because the clock or voltage was changed by hand. Running ${now}.`,
-    `No setting stayed within your limits. ${STOP[T.stop].replace('A faster clock', 'Even the lowest clock').replace('At a faster clock', 'Even at the lowest clock').replace('At a faster clock', 'Even at the lowest clock')}${T.stop === 2 || T.stop === 3 ? ' Try a lower clock or a higher voltage.' : T.stop > 3 ? ' Try higher limits or better cooling.' : ''} Running ${now} again.`,
+    `No setting stayed within your limits. ${STOP[T.stop].replace('A faster clock', 'Even the lowest clock').replace('At a faster clock', 'Even at the lowest clock').replace('At a faster clock', 'Even at the lowest clock')}${T.stop === 2 || T.stop === 3 ? ' Try a lower clock, a higher voltage or a higher limit for hardware errors.' : T.stop > 3 ? ' Try higher limits or better cooling.' : ''} Running ${now} again.`,
     'Stopped after several restarts during tests. The power supply is probably too weak for these limits.', 'Stopped, because the chip did not answer after a failed test. The miner restarted with the saved setting.'][end] || 'Off.';
 }
 function tuneDraw() {
@@ -508,19 +516,41 @@ P.tuning = {
 };
 
 const poolForm = (n, title) => `<div class="r c6"><h2>${title}</h2><form id="pool${n}">
+  ${row('p' + n + 'r', 'Type', `<select id="p${n}r" name="stratumProtocol"><option value="SV1">Pool, Stratum V1</option><option value="SV2">Pool, Stratum V2</option><option value="NODE">My own Bitcoin node, without a pool</option></select>`)}
   ${row('p' + n + 'u', 'Pool address', `<input type="text" id="p${n}u" name="stratumURL" autocomplete="off" spellcheck="false">`)}${row('p' + n + 'o', 'Port', `<input type="number" id="p${n}o" name="stratumPort" min="1" max="65535">`)}
-  ${row('p' + n + 'w', 'User', `<input type="text" id="p${n}w" name="stratumUser" autocomplete="off" spellcheck="false">`, 'Usually your Bitcoin address, a dot, then a worker name.')}
-  ${row('p' + n + 'p', 'Password', `<input type="password" id="p${n}p" name="stratumPassword" autocomplete="off">`)}
-  ${row('p' + n + 'd', 'Ask for difficulty', `<input type="number" id="p${n}d" name="stratumSuggestedDifficulty" min="0">`, '0 lets the pool decide.')}
-  ${row('p' + n + 't', 'Encryption', `<select id="p${n}t" name="stratumTLS" data-num><option value="0">None</option><option value="1">TLS</option><option value="2">TLS with my certificate</option></select>`)}
+  ${row('p' + n + 'w', 'User', `<input type="text" id="p${n}w" name="stratumUser" autocomplete="off" spellcheck="false">`, 'x')}
+  ${row('p' + n + 'p', 'Password', `<input type="password" id="p${n}p" name="stratumPassword" autocomplete="off">`, 'x')}
+  <div data-when="node"><details class="help"><summary>What the node needs</summary><p>Bitcoin Core 29 or newer, fully synced. It can be pruned. Add these lines to its <b>bitcoin.conf</b> and restart it:</p><pre data-conf></pre>
+    <p>Make the <b>rpcauth</b> line and its password with <b>rpcauth.py</b>, which comes with Bitcoin Core: <b>python3 share/rpcauth/rpcauth.py bitaxe</b>. Then enter <b>bitaxe:</b> and that password as the node login. With the last two lines, this login can only mine. Other logins keep their rights.</p>
+    <p>The login is sent without encryption, so use a node in your own network and never open its RPC port to the internet.</p></details></div>
+  <div data-when="pool">${row('p' + n + 'd', 'Ask for difficulty', `<input type="number" id="p${n}d" name="stratumSuggestedDifficulty" min="0">`, '0 lets the pool decide.')}
+  ${row('p' + n + 't', 'Encryption', `<select id="p${n}t" name="stratumTLS" data-num><option value="0">None</option><option value="1">TLS</option><option value="2">TLS with my certificate</option></select>`)}</div>
   <div data-when="cert">${row('p' + n + 'c', 'Certificate', `<textarea id="p${n}c" name="stratumCert" spellcheck="false" placeholder="-----BEGIN CERTIFICATE-----"></textarea>`)}</div>
-  ${row('p' + n + 'r', 'Protocol', `<select id="p${n}r" name="stratumProtocol"><option value="SV1">Stratum V1</option><option value="SV2">Stratum V2</option></select>`)}
   <div data-when="v2">${row('p' + n + 'k', 'Pool public key', `<input type="text" id="p${n}k" name="stratumV2AuthorityPubkey" spellcheck="false">`)}${row('p' + n + 'h', 'Channel type', `<select id="p${n}h" name="stratumV2ChannelType"><option value="extended">Extended</option><option value="standard">Standard</option></select>`)}</div>
-  ${chk('stratumDecodeCoinbase', 'Block contents', 'Read each block and check that it pays you').replaceAll('id="stratumDecodeCoinbase"', '')}${chk('stratumShareWarning', 'Warnings', 'Warn about rejected shares').replaceAll('id="stratumShareWarning"', '')}${chk('stratumExtranonceSubscribe', 'Extranonce', 'Subscribe to extranonce changes').replaceAll('id="stratumExtranonceSubscribe"', '')}
-  <div class="btns"><button class="p">Save pool</button></div></form></div>`;
+  ${chk('stratumDecodeCoinbase', 'Block contents', 'Read each block and check that it pays you').replaceAll('id="stratumDecodeCoinbase"', '')}<div data-when="pool">${chk('stratumShareWarning', 'Warnings', 'Warn about rejected shares').replaceAll('id="stratumShareWarning"', '')}${chk('stratumExtranonceSubscribe', 'Extranonce', 'Subscribe to extranonce changes').replaceAll('id="stratumExtranonceSubscribe"', '')}</div>
+  <div class="btns"><button class="p">Save</button></div></form></div>`;
+const nodeConf = ip => `server=1
+rpcbind=0.0.0.0
+rpcallowip=127.0.0.1
+rpcallowip=${ip || 'the miner’s address'}
+# replace the next line with the one from rpcauth.py
+rpcauth=bitaxe:…
+rpcwhitelist=bitaxe:getblocktemplate,submitblock,waitfornewblock,getbestblockhash,getmininginfo
+rpcwhitelistdefault=0`;
+/* Same fields, other words: a node is set up like a pool. */
+function poolWords(f, n) {
+  const p = f.stratumProtocol.value, node = p === 'NODE', label = (k, t) => { $(`label[for=p${n}${k}]`, f).textContent = t; };
+  for (const [k, on] of [['node', node], ['pool', !node], ['v2', p === 'SV2'], ['cert', !node && f.stratumTLS.value === '2']]) $$(`[data-when=${k}]`, f).forEach(e => { e.hidden = !on; });
+  label('u', node ? 'Node address' : 'Pool address'); label('o', node ? 'RPC port' : 'Port'); label('w', node ? 'Payout address' : 'User'); label('p', node ? 'Node login' : 'Password');
+  f.stratumUser.nextElementSibling.textContent = node ? 'The whole block reward goes to this Bitcoin address.' : 'Usually your Bitcoin address, a dot, then a worker name.';
+  f.stratumPassword.nextElementSibling.textContent = node ? 'User and password with a colon between them, such as bitaxe:password.' : 'Most pools accept any password, such as x.';
+  $('[data-conf]', f).textContent = nodeConf(S.ipv4);
+}
+const nodeLines = () => lines([['Node', 'pool'], ['State', 'nstate'], ['New blocks', 'npoll'], ['Block being mined', 'height'], ['Transactions', 'ntx'], ['Fees', 'nfees'], ['Reward if you find it', 'nreward'], ['Block contents read', 'nread'], ['Blocks found', 'nfound'], ['Last found block', 'nlast']]);
+
 P.pools = {
   title: 'Pools',
-  html: () => `<div class="grid"><div class="r c8"><h2>Current connection</h2><div class="two">${lines([['Pool', 'pool'], ['User', 'user'], ['Connection', 'conn'], ['Share difficulty', 'pooldiff'], ['Block height', 'height'], ['Payout', 'payout']])}${lines([['Connections made', 'connects'], ['Sessions resumed', 'resumed'], ['Shares saved in a dropout', 'held'], ['Sent afterwards', 'replayed'], ['Too old to send', 'disc']])}</div>
+  html: () => `<div class="grid"><div class="r c8" data-show="node" hidden><h2>Your node</h2>${nodeLines()}</div><div class="r c8" data-show="pool"><h2>Current connection</h2><div class="two">${lines([['Pool', 'pool'], ['User', 'user'], ['Connection', 'conn'], ['Share difficulty', 'pooldiff'], ['Block height', 'height'], ['Payout', 'payout']])}${lines([['Connections made', 'connects'], ['Sessions resumed', 'resumed'], ['Shares saved in a dropout', 'held'], ['Sent afterwards', 'replayed'], ['Too old to send', 'disc']])}</div>
     <p class="cap" id="ban"></p></div>
   <div class="r c4"><h2>Latency</h2>${pingBlock()}</div>${poolForm(0, 'Main pool')}${poolForm(1, 'Backup pool <small>used when the main pool is down, empty address removes it</small>')}
   <div class="r c6"><h2>Keep alive</h2><form id="fka">${chk('stratumKeepAlive', 'Keep alive', 'Check a silent pool connection', 'On: a dead connection is noticed after about 35 seconds. Off: after about 3 minutes, with slightly less traffic. Leave it on unless your pool or router has trouble with it.')}<div class="btns"><button class="p">Save keep alive</button></div></form></div>
@@ -529,7 +559,11 @@ P.pools = {
     const k = $('#fka'); fill(k, S); setupForm(k, async b => { if (await save(b, changes(k), 'Saved. Connecting to the pool again.')) fill(k, S); });
     for (const n of [0, 1]) {
       const f = $('#pool' + n), src = (S.pools || []).find(p => p.id === n) || {stratumURL: '', stratumPort: 3333, stratumUser: '', stratumPassword: '', stratumSuggestedDifficulty: 0, stratumTLS: 0, stratumCert: '', stratumProtocol: 'SV1', stratumV2ChannelType: 'extended', stratumV2AuthorityPubkey: '', stratumDecodeCoinbase: true, stratumShareWarning: true, stratumExtranonceSubscribe: false};
-      const vis = () => { $('[data-when=cert]', f).hidden = f.stratumTLS.value !== '2'; $('[data-when=v2]', f).hidden = f.stratumProtocol.value !== 'SV2'; };
+      const vis = () => {
+        const node = f.stratumProtocol.value === 'NODE';    // suggest the usual port after a change
+        if (vis.was !== undefined && vis.was !== node) { if (node && f.stratumPort.value !== '8332') f.stratumPort.value = 8332; else if (!node && f.stratumPort.value === '8332') f.stratumPort.value = 3333; if (f.stratumPassword.value === '*****') f.stratumPassword.value = ''; }
+        vis.was = node; poolWords(f, n);
+      };
       fill(f, src); vis();
       setupForm(f, async b => {
         const d = Object.fromEntries(fields(f).map(e => [e.name, e.type === 'checkbox' ? e.checked : val(e)]));
@@ -538,12 +572,15 @@ P.pools = {
         if (!n && !d.stratumURL) return toast('The main pool needs an address.', true);
         if (n && !d.stratumURL) { if (await act(b, () => api('system/pools/1', 'DELETE'), 'Backup pool removed.')) { await poll(); go(true); } return; }
         if (!(d.stratumPort > 0 && d.stratumPort < 65536)) return toast('The port must be between 1 and 65535.', true);
-        if (!d.stratumUser) return toast('The pool needs a user, usually your Bitcoin address.', true);
-        if (await act(b, () => api('system/pools/' + n, 'PUT', d), 'Pool saved. The miner reconnects by itself.')) { await poll(); fill(f, d); vis(); }
+        const node = d.stratumProtocol === 'NODE';
+        if (!d.stratumUser) return toast(node ? 'Enter the Bitcoin address that gets the reward.' : 'The pool needs a user, usually your Bitcoin address.', true);
+        if (node && d.stratumPassword !== '*****' && !/^[^:]+:.+/.test(d.stratumPassword)) return toast('The node login has to be user:password.', true);
+        if (node) { d.stratumTLS = 0; d.stratumSuggestedDifficulty = 0; }
+        if (await act(b, () => api('system/pools/' + n, 'PUT', d), 'Saved. The miner reconnects by itself.')) { await poll(); fill(f, d); vis(); }
       }, vis);
     }
   },
-  update(s, el) { setPings(s, el); $('#ban').textContent = s.poolBanner ? 'Message from the pool: ' + s.poolBanner : ''; const b = $('[data-do=fallback]', el); b.textContent = s.useFallbackStratum ? 'Go back to the main pool' : 'Use the backup pool now'; b.disabled = !s.useFallbackStratum && !s.fallbackStratumURL; }
+  update(s, el) { setPings(s, el); nodeView(s, el); $('#ban').textContent = s.poolBanner ? 'Message from the pool: ' + s.poolBanner : ''; const b = $('[data-do=fallback]', el); b.textContent = s.useFallbackStratum ? 'Go back to the main pool' : 'Use the backup pool now'; b.disabled = !s.useFallbackStratum && !s.fallbackStratumURL; }
 };
 
 P.network = {
@@ -730,7 +767,7 @@ const DO = {
   pickbin: () => $('#bin').click(),
   async upcheck(b) { if (await act(b, () => api('update/check', 'POST', {}), 'Asking GitHub.')) { U = {...U, job: 1, step: 'Asking GitHub', percent: 0}; await pollUpd(); } },
   async upget(b) { if (await ask('Install this update?', `Version ${String(U.latest).replace(/^v/, '')} is downloaded from GitHub and checked. Mining stops for about a minute while it is installed. Your settings and benchmarks stay.`, 'Install')) await upInstall(b, 'custom'); },
-  async upback(b) { if (await ask('Go back to the original firmware?', `This downloads the newest ESP-Miner${U?.original ? ' ' + U.original.replace(/^v/, '') : ''} from GitHub and installs it. The auto tuner, VR frequency and this interface are gone then. Clock and voltage go back to the board's normal values.\n\nTo return later, install esp-miner.bin from ${U?.repo || 'this project'} on GitHub in the original's update page.`, 'Install the original', true)) await upInstall(b, 'original'); },
+  async upback(b) { if (await ask('Go back to the original firmware?', `This downloads the newest ESP-Miner${U?.original ? ' ' + U.original.replace(/^v/, '') : ''} from GitHub and installs it. The auto tuner, VR frequency and this interface are gone then. Clock and voltage go back to the board's normal values.${S?.pools?.some(p => p.stratumProtocol === 'NODE') ? '\n\nThe original cannot mine on your own node. Choose a pool on the Pools page first.' : ''}\n\nTo return later, install esp-miner.bin from ${U?.repo || 'this project'} on GitHub in the original's update page.`, 'Install the original', true)) await upInstall(b, 'original'); },
   async boot(b) { if (await ask('Start the other version?', `The miner restarts from slot ${b.dataset.p}. You can switch back the same way.`, 'Start it') && await act(b, () => api('system/boot', 'POST', {partition: b.dataset.p}), 'Restarting…')) waitingForRestart = true; },
   async nopw(b) { if (await ask('Remove the password?', 'Anyone on your network will be able to change the settings.', 'Remove password', true) && await save(b, {axeosPassword: '', authReadRequired: 0})) { token = ''; store.set('token', ''); } },
   logout() { token = ''; store.set('token', ''); toast('Forgotten on this device.'); },

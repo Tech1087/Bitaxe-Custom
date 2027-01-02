@@ -51,6 +51,7 @@ SRCS
     "./tasks/stratum_task.c"
     "./tasks/stratum_v1_client.c"
     "./tasks/stratum_v2_client.c"
+    "./tasks/node_client.c"
     "./tasks/create_jobs_task.c"
     "./tasks/asic_result_task.c"
     "./tasks/power_management_task.c"
@@ -91,6 +92,7 @@ INCLUDE_DIRS
 
 REQUIRES
     "asic"
+    "node_mining"
     "connect"
     "dns_server"
     "mining_job"

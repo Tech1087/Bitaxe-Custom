@@ -1,8 +1,8 @@
 # Bitaxe-Custom
 
-Custom firmware for the **Bitaxe Gamma 602**, based on **[ESP-Miner](https://github.com/bitaxeorg/ESP-Miner) 2.16.0-rc0**.
+Custom firmware for the **Bitaxe Gamma 602 and 601**, based on **[ESP-Miner](https://github.com/bitaxeorg/ESP-Miner) 2.16.0-rc0**.
 
-It adds an auto tuner, a new web interface, more data from the chip, and a Wi-Fi and pool connection that recovers faster. This is an independent fork. It is not made or supported by the Bitaxe or ESP-Miner teams.
+It adds an auto tuner, solo mining on your own Bitcoin node, a new web interface, more data from the chip, and a Wi-Fi and pool connection that recovers faster. This is an independent fork. It is not made or supported by the Bitaxe or ESP-Miner teams.
 
 ![Dashboard](doc/images/dashboard.png)
 
@@ -22,7 +22,8 @@ It adds an auto tuner, a new web interface, more data from the chip, and a Wi-Fi
 
 | Board | Status |
 | --- | --- |
-| Bitaxe Gamma 602 (one BM1370) | Tested |
+| Bitaxe Gamma 602 | Tested |
+| Bitaxe Gamma 601 | Should work: ESP-Miner drives it with the same chip, regulator and fan controller as the 602. Nobody has confirmed it yet, so please [report](../../issues) how it goes |
 | Every other Bitaxe | **Not tested. Please do not install it there.** |
 
 > [!WARNING]
@@ -33,6 +34,7 @@ It adds an auto tuner, a new web interface, more data from the chip, and a Wi-Fi
 | | ESP-Miner 2.16.0-rc0 | Bitaxe-Custom 1.0.0 |
 | --- | --- | --- |
 | **Tuning** | Clock and voltage by hand | Also an auto tuner that searches within your limits and keeps the result |
+| **Your own node** | Needs a pool | Can also mine directly on your Bitcoin Core node, without a pool |
 | **Web interface** | AxeOS | New interface with nine pages, built into the firmware file |
 | **Chip data** | Hashrate, error rate, hash sections | Also results per core, repeated and invalid results, and expected against real shares |
 | **Version rolling (VR) frequency** | Fixed value | Follows the clock, so no work is done twice. Three modes that you can compare |
@@ -75,7 +77,7 @@ The tuner looks for the highest clock your chip can hold, at the lowest voltage 
 2. Set your limits:
    - **Most power:** 24 W is right for the stock 5 V, 6 A supply. Go higher only with a stronger one.
    - **Hottest chip** and **Hottest regulator:** 65 °C and 90 °C are good values.
-   - **Most hardware errors:** 0.1% is the most you can choose. Tests above your limit are not kept.
+   - **Most hardware errors:** 0.02% to 5%. Tests above your limit are not kept. 0.1% is a good start. A higher limit can reach a faster clock, but every error is lost work.
 3. To change the clock and voltage range or the test time, open **Search range and test time**.
    - **Smart search** tests only what it needs. This takes a few hours.
    - **Complete map** finds the best setting first, then also measures the rest of the range. This can take most of a day.
@@ -126,6 +128,65 @@ The chip tries many block versions. The VR frequency sets how fast it moves to t
 - **Ping to pool server** is the network delay. **Ping to Stratum** is the time from sending a share to the pool's answer. **Ping to router** shows how good your Wi-Fi is.
 
 A few stale shares are normal. They happen when a new block arrives while your share is on its way.
+
+### Solo mining on your own node
+
+![Your own node](doc/images/node.png)
+
+The miner can work straight from your Bitcoin Core node. There is no pool, no fee and no account: the node says what belongs in the next block, the miner builds it, and a block that it finds goes back to your node. The whole reward goes to your address.
+
+**The chance to find a block is the same as at a solo pool.** With one Bitaxe it is very small. You gain independence, not income.
+
+**1. Prepare the node**
+
+You need Bitcoin Core 29 or newer, fully synced. It can be pruned, and it needs no wallet.
+
+Make a login for the miner with the script that comes with Bitcoin Core:
+
+```bash
+python3 share/rpcauth/rpcauth.py bitaxe
+```
+
+It prints an `rpcauth=…` line and a password. Add this to `bitcoin.conf`, with your own `rpcauth` line and the address of your miner, and restart the node:
+
+```ini
+server=1
+rpcbind=0.0.0.0
+rpcallowip=127.0.0.1
+rpcallowip=192.0.2.10
+rpcauth=bitaxe:...
+rpcwhitelist=bitaxe:getblocktemplate,submitblock,waitfornewblock,getbestblockhash,getmininginfo
+rpcwhitelistdefault=0
+```
+
+- `rpcallowip` lets in only this computer and the miner. Give the miner a fixed address in your router.
+- `rpcwhitelist` makes sure that this login can only mine. `rpcwhitelistdefault=0` leaves your other logins as they are.
+- If a firewall runs on the node, open port 8332 for the miner only.
+
+> [!WARNING]
+> The login travels without encryption. Use it only in your own network, and never open port 8332 to the internet.
+
+**2. Set up the miner**
+
+On the **Pools** page, choose **My own Bitcoin node, without a pool** as the type of the main pool:
+
+| Field | Value |
+| --- | --- |
+| Node address | Address of the node in your network |
+| RPC port | 8332 |
+| Payout address | Your Bitcoin address. Check it carefully |
+| Node login | `bitaxe:` and the password from the script |
+
+Set a normal solo pool as the **Backup pool**. The miner switches to it when the node does not answer, and goes back when it does.
+
+Good to know:
+
+- There are no shares. Only a full block is sent, so **Ping to Stratum** is not shown. **Best share** still shows how close you came.
+- When a new block arrives, the miner starts at once on an empty block and adds the transactions a few seconds later.
+- Transactions are read once per block. Later ones go into the next block.
+- If you find a block while the node is away, the miner keeps it and tries again for up to an hour.
+
+This was tested with Bitcoin Core 32.2 on a test network, where the node accepted the blocks. A real block has not been found with it yet.
 
 ### Other pages
 
@@ -181,7 +242,10 @@ If you publish your own version, change `FIRMWARE_REPO` in `main/firmware_info.h
 | --- | --- |
 | The page looks old or broken after an update | Reload it with Ctrl + F5 |
 | "Press the BOOT button" | Press **BOOT** on the miner once, then try again within 2 minutes |
-| The tuner finds no stable setting | Lower **Clock from**, or raise the highest voltage or the power limit |
+| The tuner finds no stable setting | Lower **Clock from**, or raise the highest voltage, the power limit or the error limit |
+| "The node refuses the login" | The user or password is wrong, or the node was not restarted |
+| "The node refuses this miner" | Check the miner's address in `rpcallowip` and the calls in `rpcwhitelist` |
+| "No answer from the node" | Check the address, `rpcbind` and the firewall of the node |
 | The tuner stops after several restarts | The power supply is probably too weak. Lower the power limit |
 | The miner does not join your Wi-Fi | Wait for the hotspot. The miner's screen shows its name and password |
 | Anything else | Open an [issue](../../issues). Add the log from the **Log** page, but remove your payout address, Wi-Fi name and IP addresses first |
@@ -204,6 +268,7 @@ Most of the work in here comes from the ESP-Miner and Bitaxe projects, so please
 
 - **[ESP-Miner](https://github.com/bitaxeorg/ESP-Miner)** by the Open Source Miners United community and [all its contributors](https://github.com/bitaxeorg/ESP-Miner/graphs/contributors). This firmware is a fork of it and would not exist without it.
 - **[Bitaxe](https://github.com/bitaxeorg)**, the open source miner hardware.
+- **[ESP-Miner-NerdQAxePlus](https://github.com/shufps/ESP-Miner-NerdQAxePlus)** and nerd-os-rs by shufps. The code that builds blocks for your own node comes from there.
 - The interface uses the [Saira](https://github.com/Omnibus-Type/Saira) font by Omnibus-Type, under the [SIL Open Font License](main/http_server/www/saira-LICENSE.txt).
 
 Licensed under the [GNU General Public License v3.0](LICENSE), like ESP-Miner. The source of every release is in this repository. There is no warranty.

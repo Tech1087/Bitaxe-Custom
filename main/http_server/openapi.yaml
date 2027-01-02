@@ -48,7 +48,7 @@ components:
       properties:
         stratumProtocol:
           type: string
-          enum: [SV1, SV2]
+          enum: [SV1, SV2, NODE]
           description: Stratum protocol
         stratumURL:
           type: string
@@ -457,7 +457,7 @@ components:
           description: Warn on the dashboard when the payout share of the coinbase reward is low, while mining on the fallback pool
         fallbackStratumProtocol:
           type: string
-          enum: [SV1, SV2]
+          enum: [SV1, SV2, NODE]
           description: Configured fallback stratum protocol
         fallbackStratumV2AuthorityPubkey:
           type: string
@@ -672,7 +672,7 @@ components:
           description: Primary stratum server port
         stratumProtocol:
           type: string
-          enum: [SV1, SV2]
+          enum: [SV1, SV2, NODE]
           description: Configured stratum protocol
         stratumV2AuthorityPubkey:
           type: string
@@ -717,6 +717,28 @@ components:
         baseVersion:
           type: string
           description: ESP-Miner version this firmware is based on
+        node:
+          type: object
+          description: >
+            Only while the miner works on your own node. Height, transactions, size, fees and reward (in sat) belong to
+            the block being mined, `age` and `readMs` tell when and how fast it was read.
+          properties:
+            running: {type: boolean}
+            longPoll: {type: boolean, description: The node reports a new block at once}
+            emptyJob: {type: boolean, description: Mining without transactions until they are read}
+            height: {type: integer}
+            transactions: {type: integer}
+            sizeKb: {type: integer}
+            fees: {type: integer}
+            reward: {type: integer}
+            readMs: {type: integer}
+            age: {type: integer}
+            blocksFound: {type: integer}
+            blocksAccepted: {type: integer}
+            blocksWaiting: {type: integer}
+            lastBlock: {type: string}
+            lastResult: {type: string}
+            error: {type: string}
         stratumKeepAlive:
           type: integer
           description: Whether TCP keep alive is used for the pool connection (0 or 1)
@@ -1012,8 +1034,8 @@ components:
             - 3333
         stratumProtocol:
           type: string
-          description: Stratum protocol
-          enum: [SV1, SV2]
+          description: Pool protocol. NODE is your own Bitcoin Core node.
+          enum: [SV1, SV2, NODE]
           examples:
             - "SV1"
         stratumV2ChannelType:
@@ -1039,8 +1061,8 @@ components:
             - 3333
         fallbackStratumProtocol:
           type: string
-          description: Fallback stratum protocol
-          enum: [SV1, SV2]
+          description: Protocol of the backup pool. NODE is your own Bitcoin Core node.
+          enum: [SV1, SV2, NODE]
           examples:
             - "SV1"
         fallbackStratumV2ChannelType:
